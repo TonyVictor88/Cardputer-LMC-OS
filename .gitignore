@@ -1,0 +1,8 @@
+# Build & IDE caches
+.pio/
+.pyi_build/
+.vscode/
+__pycache__/
+*.pyc
+*.pyo
+*.spec
