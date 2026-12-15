@@ -490,7 +490,8 @@ class DspProcessor:
                 dry = self.dry_tail[:n_out]
                 self.dry_tail = self.dry_tail[n_out:]
                 self.last_vad = 0.4 * self.last_vad + 0.6 * vad_max
-                y16 = dry * (1.0 - denoise_strength) + wet * denoise_strength
+                dry_mix = (1.0 - denoise_strength) ** 2.5
+                y16 = dry * dry_mix + wet * (1.0 - dry_mix)
                 n24_out = (n_out * 3) // 2
             else:
                 self.gtcrn_tail = np.concatenate((self.gtcrn_tail, x16))
@@ -506,7 +507,8 @@ class DspProcessor:
                 self.gtcrn_dry_tail = self.gtcrn_dry_tail[n_gt:]
                 wet = np.concatenate(wet_parts)
                 self.last_vad = 0.6
-                y16 = dry16 * (1.0 - denoise_strength) + wet * denoise_strength
+                dry_mix = (1.0 - denoise_strength) ** 2.5
+                y16 = dry16 * dry_mix + wet * (1.0 - dry_mix)
                 n24_out = (n_gt * 3) // 2
             xp = np.linspace(0.0, float(len(y16)), len(y16) + 1)
             yp = np.concatenate(([self.prev_y16_end], y16))
