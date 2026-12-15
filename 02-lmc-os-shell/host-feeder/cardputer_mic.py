@@ -426,9 +426,13 @@ class DspProcessor:
             self.active_algo = algo
 
         if in_sr == 16000:
-            x = self.rs_16_in.resample_chunk(pcm_i16.astype(np.float32), last=False).astype(np.float64)
-            if len(x) == 0:
-                return np.zeros(0, dtype=np.int16), -90.0, -90.0, False
+            n_in = len(pcm_i16)
+            n24 = (n_in * 3) // 2
+            x = np.interp(
+                np.linspace(0.0, 1.0, n24, endpoint=False),
+                np.linspace(0.0, 1.0, n_in, endpoint=False),
+                pcm_i16.astype(np.float64),
+            )
         else:
             x = pcm_i16.astype(np.float64)
 
@@ -454,9 +458,13 @@ class DspProcessor:
             x_hp = np.concatenate(aec_parts)
 
         if algo in ("rnnoise", "gtcrn"):
-            x16 = self.rs_24_to_16.resample_chunk(x_hp.astype(np.float32), last=False)
-            if len(x16) == 0:
-                return np.zeros(0, dtype=np.int16), in_db, -90.0, False
+            n24 = len(x_hp)
+            n16 = (n24 * 2) // 3
+            x16 = np.interp(
+                np.linspace(0.0, 1.0, n16, endpoint=False),
+                np.linspace(0.0, 1.0, n24, endpoint=False),
+                x_hp,
+            ).astype(np.float32)
             if algo == "rnnoise":
                 x16_i16 = np.clip(x16, -32768.0, 32767.0).astype(np.int16)
                 self.dry_tail = np.concatenate((self.dry_tail, x16.astype(np.float64)))
@@ -475,6 +483,7 @@ class DspProcessor:
                 self.dry_tail = self.dry_tail[n_out:]
                 self.last_vad = 0.4 * self.last_vad + 0.6 * vad_max
                 y16 = dry * (1.0 - denoise_strength) + wet * denoise_strength
+                n24_out = (n_out * 3) // 2
             else:
                 self.gtcrn_tail = np.concatenate((self.gtcrn_tail, x16))
                 self.gtcrn_dry_tail = np.concatenate((self.gtcrn_dry_tail, x16))
@@ -490,9 +499,12 @@ class DspProcessor:
                 wet = np.concatenate(wet_parts)
                 self.last_vad = 0.6
                 y16 = dry16 * (1.0 - denoise_strength) + wet * denoise_strength
-            y = self.rs_16_to_24.resample_chunk(y16.astype(np.float32), last=False).astype(np.float64)
-            if len(y) == 0:
-                return np.zeros(0, dtype=np.int16), in_db, -90.0, False
+                n24_out = (n_gt * 3) // 2
+            y = np.interp(
+                np.linspace(0.0, 1.0, n24_out, endpoint=False),
+                np.linspace(0.0, 1.0, len(y16), endpoint=False),
+                y16,
+            )
         elif algo == "wiener":
             self.wiener_tail = np.concatenate((self.wiener_tail, x_hp))
             n_wi = (len(self.wiener_tail) // self.HOP_24) * self.HOP_24
@@ -646,6 +658,7 @@ def audio_worker(state: AudioState, port: int, dev_id: int, cli_log: bool = Fals
     last_ack = 0.0
     ring_lock = threading.Lock()
     pcm_ring = bytearray()
+    mon_ring = bytearray()
     primed = False
     CHUNK_BYTES = 480  # fixed 10ms @ 24kHz (240 samples) steady-state waveOut frames
 
@@ -656,35 +669,40 @@ def audio_worker(state: AudioState, port: int, dev_id: int, cli_log: bool = Fals
                 cnt += 1
         return cnt
 
+    def count_mon_inflight():
+        cnt = 0
+        for mh in mon_hdrs:
+            if not (mh.dwFlags & WHDR_DONE):
+                cnt += 1
+        return cnt
+
     mon_duck = 1.0
     was_mon_on = False
 
+    def flush_mon_frame(pcm_bytes):
+        nonlocal mon_idx, mon_duck
+        if hwo_mon is None:
+            return False
+        mon_arr = np.frombuffer(pcm_bytes, dtype="<i2").astype(np.float32)
+        if np.max(np.abs(mon_arr)) > 22000.0:
+            mon_duck = max(0.08, mon_duck * 0.65)
+        else:
+            mon_duck = min(1.0, mon_duck + 0.015)
+        mon_scaled = np.clip(mon_arr * (0.35 * mon_duck), -14000.0, 14000.0).astype("<i2").tobytes()
+        for _ in range(POOL):
+            mh = mon_hdrs[mon_idx]
+            mb = mon_bufs[mon_idx]
+            mon_idx = (mon_idx + 1) % POOL
+            if mh.dwFlags & WHDR_DONE:
+                ctypes.memmove(mb, mon_scaled, len(mon_scaled))
+                mh.dwBufferLength = len(mon_scaled)
+                winmm.waveOutWrite(hwo_mon, ctypes.byref(mh), ctypes.sizeof(mh))
+                return True
+        return False
+
     def flush_frame(pcm_bytes):
-        nonlocal idx, pkts, mon_idx, mon_duck, was_mon_on
+        nonlocal idx, pkts
         flen = len(pcm_bytes)
-        with state.lock:
-            mon_on = state.monitor
-        if not mon_on and was_mon_on and hwo_mon is not None:
-            winmm.waveOutReset(hwo_mon)
-            mon_duck = 1.0
-        was_mon_on = mon_on
-        if mon_on and hwo_mon is not None:
-            # Anti-feedback protection on monitor output only (CABLE Input stays full level)
-            mon_arr = np.frombuffer(pcm_bytes, dtype="<i2").astype(np.float32)
-            if np.max(np.abs(mon_arr)) > 22000.0:
-                mon_duck = max(0.08, mon_duck * 0.65)
-            else:
-                mon_duck = min(1.0, mon_duck + 0.015)
-            mon_scaled = np.clip(mon_arr * (0.35 * mon_duck), -14000.0, 14000.0).astype("<i2").tobytes()
-            for _ in range(POOL):
-                mh = mon_hdrs[mon_idx]
-                mb = mon_bufs[mon_idx]
-                mon_idx = (mon_idx + 1) % POOL
-                if mh.dwFlags & WHDR_DONE:
-                    ctypes.memmove(mb, mon_scaled, len(mon_scaled))
-                    mh.dwBufferLength = len(mon_scaled)
-                    winmm.waveOutWrite(hwo_mon, ctypes.byref(mh), ctypes.sizeof(mh))
-                    break
         for _ in range(POOL):
             h = hdrs[idx]
             b = bufs[idx]
@@ -698,13 +716,22 @@ def audio_worker(state: AudioState, port: int, dev_id: int, cli_log: bool = Fals
         return False
 
     def player_loop():
-        nonlocal primed
+        nonlocal primed, mon_duck, was_mon_on
         while state.running:
             with state.lock:
                 lat_mode = state.latency_mode
+                mon_on = state.monitor
             prime_frames, max_inflight, _ = LATENCY_PRESETS[lat_mode]
             prime_bytes = prime_frames * CHUNK_BYTES
             max_ring_bytes = max_inflight * CHUNK_BYTES
+
+            if not mon_on and was_mon_on:
+                if hwo_mon is not None:
+                    winmm.waveOutReset(hwo_mon)
+                mon_duck = 1.0
+                with ring_lock:
+                    mon_ring.clear()
+            was_mon_on = mon_on
 
             with ring_lock:
                 rlen = len(pcm_ring)
@@ -721,12 +748,23 @@ def audio_worker(state: AudioState, port: int, dev_id: int, cli_log: bool = Fals
                             state.dropped_pkts += 1
 
                 wrote_any = False
-
                 while primed and len(pcm_ring) >= CHUNK_BYTES and count_inflight() < max_inflight:
                     chunk = bytes(pcm_ring[:CHUNK_BYTES])
                     del pcm_ring[:CHUNK_BYTES]
                     flush_frame(chunk)
                     wrote_any = True
+
+                if mon_on and hwo_mon is not None:
+                    if len(mon_ring) > max_ring_bytes:
+                        excess_m = ((len(mon_ring) - max_ring_bytes) // 2) * 2
+                        if excess_m > 0:
+                            del mon_ring[:excess_m]
+                    while primed and len(mon_ring) >= CHUNK_BYTES and count_mon_inflight() < max_inflight:
+                        mchunk = bytes(mon_ring[:CHUNK_BYTES])
+                        del mon_ring[:CHUNK_BYTES]
+                        flush_mon_frame(mchunk)
+                elif len(mon_ring) > 0:
+                    mon_ring.clear()
 
             if wrote_any:
                 with ring_lock:
@@ -801,8 +839,11 @@ def audio_worker(state: AudioState, port: int, dev_id: int, cli_log: bool = Fals
             )
             if len(pcm_out) == 0:
                 continue
+            raw_out = pcm_out.tobytes()
             with ring_lock:
-                pcm_ring.extend(pcm_out.tobytes())
+                pcm_ring.extend(raw_out)
+                if state.monitor:
+                    mon_ring.extend(raw_out)
 
             with state.lock:
                 state.connected = True
