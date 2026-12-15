@@ -98,7 +98,7 @@ def find_vbcable_device():
 class AudioState:
     """Thread-safe shared parameters and live telemetry between DSP thread and UI."""
 
-    def __init__(self, gain=5.0, denoise=0.70, gate_db=-42.0, latency_mode="balanced", muted=False, agc_max=3.0, algo="gtcrn", aec=True):
+    def __init__(self, gain=5.0, denoise=0.90, gate_db=-42.0, latency_mode="balanced", muted=False, agc_max=3.0, algo="gtcrn", aec=True):
         self.lock = threading.Lock()
         self.gain = float(gain)
         self.denoise = float(denoise)
@@ -296,11 +296,11 @@ class DspProcessor:
         self.rn = RNNoise(sample_rate=16000)
         self.hp_prev_x = 0.0
         self.hp_prev_y = 0.0
-        self.dry_tail = np.zeros(0, dtype=np.float64)
+        self.dry_tail = np.zeros(320, dtype=np.float64)
         self.aec_mic_tail = np.zeros(0, dtype=np.float64)
         self.aec_ref_tail = np.zeros(0, dtype=np.float64)
         self.gtcrn_tail = np.zeros(0, dtype=np.float32)
-        self.gtcrn_dry_tail = np.zeros(0, dtype=np.float32)
+        self.gtcrn_dry_tail = np.zeros(self.HOP_16, dtype=np.float32)
         self.wiener_tail = np.zeros(0, dtype=np.float64)
         self.gate_env = 0.0
         self.hangover = 0
@@ -345,11 +345,11 @@ class DspProcessor:
 
     def reset_noise(self):
         self.rn = RNNoise(sample_rate=16000)
-        self.dry_tail = np.zeros(0, dtype=np.float64)
+        self.dry_tail = np.zeros(320, dtype=np.float64)
         self.aec_mic_tail = np.zeros(0, dtype=np.float64)
         self.aec_ref_tail = np.zeros(0, dtype=np.float64)
         self.gtcrn_tail = np.zeros(0, dtype=np.float32)
-        self.gtcrn_dry_tail = np.zeros(0, dtype=np.float32)
+        self.gtcrn_dry_tail = np.zeros(self.HOP_16, dtype=np.float32)
         self.wiener_tail = np.zeros(0, dtype=np.float64)
         self.in_buf16.fill(0.0)
         self.ola_buf16.fill(0.0)
@@ -696,11 +696,11 @@ def audio_worker(state: AudioState, port: int, dev_id: int, cli_log: bool = Fals
         if hwo_mon is None:
             return False
         mon_arr = np.frombuffer(pcm_bytes, dtype="<i2").astype(np.float32)
-        if np.max(np.abs(mon_arr)) > 22000.0:
-            mon_duck = max(0.08, mon_duck * 0.65)
+        if np.max(np.abs(mon_arr)) > 31000.0:
+            mon_duck = max(0.15, mon_duck * 0.70)
         else:
-            mon_duck = min(1.0, mon_duck + 0.015)
-        mon_scaled = np.clip(mon_arr * (0.35 * mon_duck), -14000.0, 14000.0).astype("<i2").tobytes()
+            mon_duck = min(1.0, mon_duck + 0.025)
+        mon_scaled = np.clip(mon_arr * mon_duck, -32768.0, 32767.0).astype("<i2").tobytes()
         for _ in range(POOL):
             mh = mon_hdrs[mon_idx]
             mb = mon_bufs[mon_idx]
