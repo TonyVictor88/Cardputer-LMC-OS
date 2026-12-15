@@ -40,10 +40,10 @@ CALLBACK_NULL = 0x00000000
 WHDR_DONE = 0x00000001
 
 LATENCY_PRESETS = {
-    "ultra": (2, 4, "极低 20ms"),
-    "low": (3, 6, "低延迟 30ms"),
-    "balanced": (5, 9, "均衡 50ms"),
-    "smooth": (10, 15, "平滑 100ms"),
+    "ultra": (2, 6, "极低 20ms"),
+    "low": (3, 8, "低延迟 30ms"),
+    "balanced": (5, 12, "均衡 50ms"),
+    "smooth": (10, 18, "平滑 100ms"),
 }
 
 
@@ -671,6 +671,7 @@ def audio_worker(state: AudioState, port: int, dev_id: int, cli_log: bool = Fals
     pcm_ring = bytearray()
     mon_ring = bytearray()
     primed = False
+    mon_primed = False
     CHUNK_BYTES = 480  # fixed 10ms @ 24kHz (240 samples) steady-state waveOut frames
 
     def count_inflight():
@@ -727,25 +728,33 @@ def audio_worker(state: AudioState, port: int, dev_id: int, cli_log: bool = Fals
         return False
 
     def player_loop():
-        nonlocal primed, mon_duck, was_mon_on
+        nonlocal primed, mon_primed, mon_duck, was_mon_on
         while state.running:
             with state.lock:
                 lat_mode = state.latency_mode
                 mon_on = state.monitor
             prime_frames, max_inflight, _ = LATENCY_PRESETS[lat_mode]
             prime_bytes = prime_frames * CHUNK_BYTES
+            mon_prime_bytes = max(prime_bytes, 4 * CHUNK_BYTES)
             max_ring_bytes = max_inflight * CHUNK_BYTES
 
             if not mon_on and was_mon_on:
                 if hwo_mon is not None:
                     winmm.waveOutReset(hwo_mon)
                 mon_duck = 1.0
+                mon_primed = False
+                with ring_lock:
+                    mon_ring.clear()
+            elif mon_on and not was_mon_on:
+                mon_primed = False
                 with ring_lock:
                     mon_ring.clear()
             was_mon_on = mon_on
 
             with ring_lock:
                 rlen = len(pcm_ring)
+                if primed and rlen < CHUNK_BYTES and count_inflight() == 0:
+                    primed = False
                 if not primed:
                     if rlen >= prime_bytes:
                         primed = True
@@ -766,16 +775,22 @@ def audio_worker(state: AudioState, port: int, dev_id: int, cli_log: bool = Fals
                     wrote_any = True
 
                 if mon_on and hwo_mon is not None:
-                    if len(mon_ring) > max_ring_bytes:
+                    if mon_primed and len(mon_ring) < CHUNK_BYTES and count_mon_inflight() == 0:
+                        mon_primed = False
+                    if not mon_primed and len(mon_ring) >= mon_prime_bytes:
+                        mon_primed = True
+                    if mon_primed and len(mon_ring) > max_ring_bytes:
                         excess_m = ((len(mon_ring) - max_ring_bytes) // 2) * 2
                         if excess_m > 0:
                             del mon_ring[:excess_m]
-                    while primed and len(mon_ring) >= CHUNK_BYTES and count_mon_inflight() < max_inflight:
+                    while mon_primed and len(mon_ring) >= CHUNK_BYTES and count_mon_inflight() < max_inflight:
                         mchunk = bytes(mon_ring[:CHUNK_BYTES])
                         del mon_ring[:CHUNK_BYTES]
                         flush_mon_frame(mchunk)
-                elif len(mon_ring) > 0:
-                    mon_ring.clear()
+                else:
+                    mon_primed = False
+                    if len(mon_ring) > 0:
+                        mon_ring.clear()
 
             if wrote_any:
                 with ring_lock:
@@ -830,7 +845,7 @@ def audio_worker(state: AudioState, port: int, dev_id: int, cli_log: bool = Fals
                 muted = state.muted
                 agc_max = state.agc_max
                 algo = state.algo
-                aec_on = state.aec
+                aec_on = state.aec and (not state.monitor)
                 recal = state.recalibrate
                 state.recalibrate = False
                 send_rate = state.target_rate if state.pending_rate_cmd else 0
