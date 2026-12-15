@@ -529,13 +529,12 @@ class DspProcessor:
         if muted:
             return np.zeros(len(y), dtype=np.int16), in_db, -90.0, False
 
-        # Smooth AGC BEFORE manual gain (normalizes pre-gain speech toward 2500 RMS,
-        # so manual MIC GAIN slider always scales output volume directly without AGC fighting it)
+        # Smooth AGC BEFORE manual gain (only boost actual speech >180 RMS, never quiet breath tails)
         if agc_max > 1.05 and self.last_vad >= 0.28:
             cur_rms = float(np.sqrt(np.mean(y * y)) + 1e-9)
-            if cur_rms > 35.0:
+            if cur_rms > 180.0:
                 desired = min(agc_max, max(0.7, 2500.0 / cur_rms))
-                rate = 0.16 if desired < self.agc_gain else 0.07
+                rate = 0.16 if desired < self.agc_gain else 0.06
                 self.agc_gain = (1.0 - rate) * self.agc_gain + rate * desired
         elif agc_max <= 1.05:
             self.agc_gain = 1.0
@@ -545,21 +544,25 @@ class DspProcessor:
         clean_rms = float(np.sqrt(np.mean(y * y)) + 1e-9)
         clean_db = 20.0 * math.log10(clean_rms / 32768.0)
 
-        # Dual VAD + dB noise gate (RNNoise uses neural VAD+dB; GTCRN/Wiener/Raw use clean_db)
+        # Dual VAD + dB noise gate with per-sample smooth ramp (no 16ms staircase clicks)
         gate_open = True
         if gate_db > -64.5:
+            prev_env = self.gate_env
             vad_ok = (self.last_vad >= 0.38) if (algo == "rnnoise" and denoise_strength >= 0.2) else True
             speech_detected = (clean_db >= gate_db) and vad_ok
             if speech_detected:
-                self.hangover = 8
+                self.hangover = 18  # ~288ms natural word-pause hold
                 self.gate_env = min(1.0, self.gate_env + 0.85)
             elif self.hangover > 0:
                 self.hangover -= 1
                 self.gate_env = min(1.0, self.gate_env + 0.40)
             else:
                 gate_open = False
-                self.gate_env = max(0.0, self.gate_env * 0.68 - 0.03)
-            y *= self.gate_env
+                self.gate_env = max(0.0, self.gate_env * 0.78 - 0.015)
+            if prev_env != self.gate_env:
+                y *= np.linspace(prev_env, self.gate_env, len(y), dtype=np.float64)
+            else:
+                y *= self.gate_env
         else:
             self.gate_env = 1.0
 
