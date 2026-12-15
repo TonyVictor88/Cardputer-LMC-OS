@@ -19,6 +19,8 @@ import time
 
 import numpy as np
 import onnxruntime as ort
+import pyaudiowpatch as pyaudio
+import soxr
 from pyrnnoise import RNNoise
 
 ALGO_LABELS = {
@@ -96,7 +98,7 @@ def find_vbcable_device():
 class AudioState:
     """Thread-safe shared parameters and live telemetry between DSP thread and UI."""
 
-    def __init__(self, gain=5.0, denoise=1.0, gate_db=-42.0, latency_mode="balanced", muted=False, agc_max=3.0, algo="gtcrn"):
+    def __init__(self, gain=5.0, denoise=1.0, gate_db=-42.0, latency_mode="balanced", muted=False, agc_max=3.0, algo="gtcrn", aec=True):
         self.lock = threading.Lock()
         self.gain = float(gain)
         self.denoise = float(denoise)
@@ -105,6 +107,7 @@ class AudioState:
         self.muted = bool(muted)
         self.agc_max = float(agc_max)
         self.algo = algo if algo in ALGO_LABELS else "gtcrn"
+        self.aec = bool(aec)
         self.recalibrate = True
 
         self.running = True
@@ -118,6 +121,156 @@ class AudioState:
         self.gate_open = False
         self.dropped_pkts = 0
         self.error_msg = ""
+
+
+class WasapiLoopbackRef:
+    """Non-blocking Windows WASAPI loopback capture resampled to 16kHz mono for AEC."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.ring = np.zeros(0, dtype=np.float32)
+        self.last_cb = 0.0
+        self.pa = None
+        self.stream = None
+        self.available = False
+        self.dev_name = ""
+
+    def start(self):
+        try:
+            self.pa = pyaudio.PyAudio()
+            wasapi = self.pa.get_host_api_info_by_type(pyaudio.paWASAPI)
+            spk = self.pa.get_device_info_by_index(wasapi["defaultOutputDevice"])
+            lb = None
+            for d in self.pa.get_loopback_device_info_generator():
+                if spk["name"] in d["name"]:
+                    lb = d
+                    break
+            if lb is None:
+                self.stop()
+                return
+            rate = int(lb["defaultSampleRate"])
+            ch = max(1, int(lb["maxInputChannels"]))
+            self.dev_name = lb["name"]
+            rs = soxr.ResampleStream(rate, 16000, 1, dtype="float32", quality="LQ")
+
+            def _cb(in_data, _fc, _ti, _status):
+                arr = np.frombuffer(in_data, dtype=np.int16).reshape(-1, ch).mean(axis=1).astype(np.float32)
+                y = rs.resample_chunk(arr, last=False)
+                if len(y) > 0:
+                    with self.lock:
+                        self.ring = np.concatenate((self.ring, y))
+                        if len(self.ring) > 8000:
+                            self.ring = self.ring[-8000:]
+                        self.last_cb = time.time()
+                return (None, pyaudio.paContinue)
+
+            self.stream = self.pa.open(
+                format=pyaudio.paInt16,
+                channels=ch,
+                rate=rate,
+                input=True,
+                input_device_index=lb["index"],
+                frames_per_buffer=max(128, int(rate * 0.016)),
+                stream_callback=_cb,
+            )
+            self.stream.start_stream()
+            self.available = True
+        except Exception:
+            self.stop()
+
+    def pop_samples(self, n):
+        with self.lock:
+            if not self.available or (time.time() - self.last_cb > 0.25) or len(self.ring) == 0:
+                return np.zeros(n, dtype=np.float64)
+            take = min(n, len(self.ring))
+            out = self.ring[:take].astype(np.float64)
+            self.ring = self.ring[take:]
+        if take < n:
+            out = np.pad(out, (0, n - take))
+        return out
+
+    def stop(self):
+        self.available = False
+        try:
+            if self.stream is not None:
+                self.stream.stop_stream()
+                self.stream.close()
+        except Exception:
+            pass
+        self.stream = None
+        try:
+            if self.pa is not None:
+                self.pa.terminate()
+        except Exception:
+            pass
+        self.pa = None
+
+
+class AecProcessor:
+    """256ms Partitioned-Block Frequency-Domain NLMS Echo Canceller + Residual Suppression."""
+
+    WIN_LEN = 512
+    HOP = 256
+    BLOCKS = 16  # 16 * 16ms = 256ms tail covers speaker->air->Cardputer->WiFi delay
+
+    def __init__(self):
+        n = np.arange(self.WIN_LEN, dtype=np.float64)
+        self.win = np.sqrt(0.5 * (1.0 - np.cos(2.0 * np.pi * n / self.WIN_LEN)))
+        self.mic_buf = np.zeros(self.WIN_LEN, dtype=np.float64)
+        self.ref_buf = np.zeros(self.WIN_LEN, dtype=np.float64)
+        self.ola_buf = np.zeros(self.WIN_LEN, dtype=np.float64)
+        n_bins = self.WIN_LEN // 2 + 1
+        self.x_hist = np.zeros((self.BLOCKS, n_bins), dtype=np.complex128)
+        self.w = np.zeros((self.BLOCKS, n_bins), dtype=np.complex128)
+
+    def reset(self):
+        self.mic_buf.fill(0.0)
+        self.ref_buf.fill(0.0)
+        self.ola_buf.fill(0.0)
+        self.x_hist.fill(0.0)
+        self.w.fill(0.0)
+
+    def process_hop(self, mic_hop, ref_hop):
+        self.mic_buf[:self.HOP] = self.mic_buf[self.HOP:]
+        self.mic_buf[self.HOP:] = mic_hop / 32768.0
+        self.ref_buf[:self.HOP] = self.ref_buf[self.HOP:]
+        self.ref_buf[self.HOP:] = ref_hop / 32768.0
+
+        Y = np.fft.rfft(self.mic_buf * self.win)
+        X = np.fft.rfft(self.ref_buf * self.win)
+
+        self.x_hist[1:] = self.x_hist[:-1]
+        self.x_hist[0] = X
+
+        ref_energy = float(np.mean(np.abs(self.x_hist) ** 2))
+        if ref_energy > 1e-6:
+            E_hat = np.sum(self.w * self.x_hist, axis=0)
+            E = Y - E_hat
+
+            P_x = np.sum(np.abs(self.x_hist) ** 2, axis=0) + 1e-4
+            y_e = float(np.sum(np.abs(Y) ** 2)) + 1e-8
+            e_e = float(np.sum(np.abs(E) ** 2)) + 1e-8
+            # Double-talk protection: slow adaptation when near-end speech dominates
+            dt_ratio = e_e / (y_e + 1e-8)
+            mu = 0.26 if dt_ratio < 1.5 else 0.04
+            self.w += mu * np.conj(self.x_hist) * (E[None, :] / P_x[None, :])
+            # Gentle leakage prevents weight drift
+            self.w *= 0.998
+
+            # Soft residual echo post-filter
+            echo_p = np.abs(E_hat) ** 2
+            err_p = np.abs(E) ** 2 + 1e-8
+            g_res = np.maximum(0.18, 1.0 - 0.80 * (echo_p / (err_p + echo_p)))
+            E *= g_res
+        else:
+            E = Y
+
+        recon = np.fft.irfft(E, n=self.WIN_LEN) * self.win
+        self.ola_buf += recon
+        out_hop = self.ola_buf[:self.HOP].copy()
+        self.ola_buf[:self.HOP] = self.ola_buf[self.HOP:]
+        self.ola_buf[self.HOP:] = 0.0
+        return out_hop * 32768.0
 
 
 class DspProcessor:
@@ -136,6 +289,7 @@ class DspProcessor:
         self.last_vad = 0.0
         self.agc_gain = 1.0
         self.active_algo = "gtcrn"
+        self.aec = AecProcessor()
 
         # 50%-OLA sqrt-Hann window shared by GTCRN & Wiener
         n = np.arange(self.WIN_LEN, dtype=np.float32)
@@ -171,6 +325,7 @@ class DspProcessor:
         self.g_inter.fill(0.0)
         self.w_calib = 12
         self.w_gain.fill(0.2)
+        self.aec.reset()
 
     def _hpf_80hz(self, x_f64):
         out = np.empty_like(x_f64)
@@ -236,7 +391,7 @@ class DspProcessor:
         self.ola_buf[self.HOP:] = 0.0
         return out_hop.astype(np.float64)
 
-    def process_frame(self, pcm_i16, gain, denoise_strength, gate_db, muted, recalibrate, agc_max=3.0, algo="gtcrn"):
+    def process_frame(self, pcm_i16, gain, denoise_strength, gate_db, muted, recalibrate, agc_max=3.0, algo="gtcrn", ref_f64=None, aec_enabled=True):
         if recalibrate or algo != self.active_algo:
             self.reset_noise()
             self.active_algo = algo
@@ -246,6 +401,17 @@ class DspProcessor:
         in_db = 20.0 * math.log10(in_rms / 32768.0)
 
         x_hp = self._hpf_80hz(x)
+
+        if aec_enabled and ref_f64 is not None and len(ref_f64) == len(x_hp):
+            aec_parts = []
+            for off in range(0, len(x_hp), self.HOP):
+                mh = x_hp[off:off + self.HOP]
+                rh = ref_f64[off:off + self.HOP]
+                if len(mh) < self.HOP:
+                    mh = np.pad(mh, (0, self.HOP - len(mh)))
+                    rh = np.pad(rh, (0, self.HOP - len(rh)))
+                aec_parts.append(self.aec.process_hop(mh, rh)[:len(x_hp) - off])
+            x_hp = np.concatenate(aec_parts)[:len(x_hp)]
 
         if algo == "rnnoise":
             x_hp_i16 = np.clip(x_hp, -32768.0, 32767.0).astype(np.int16)
@@ -399,6 +565,8 @@ def audio_worker(state: AudioState, port: int, dev_id: int, cli_log: bool = Fals
         print(f"[cardputer-mic] listening UDP:{port} -> dev#{dev_id} '{dev_name}'")
 
     dsp = DspProcessor()
+    loopback = WasapiLoopbackRef()
+    loopback.start()
     idx = 0
     pkts = 0
     last_log = time.time()
@@ -514,12 +682,14 @@ def audio_worker(state: AudioState, port: int, dev_id: int, cli_log: bool = Fals
                 muted = state.muted
                 agc_max = state.agc_max
                 algo = state.algo
+                aec_on = state.aec
                 recal = state.recalibrate
                 state.recalibrate = False
 
             pcm_in = np.frombuffer(raw[:n_samp * 2], dtype="<i2")
+            ref_in = loopback.pop_samples(len(pcm_in)) if aec_on else None
             pcm_out, in_db, out_db, gate_open = dsp.process_frame(
-                pcm_in, gain, denoise, gate_db, muted, recal, agc_max, algo
+                pcm_in, gain, denoise, gate_db, muted, recal, agc_max, algo, ref_in, aec_on
             )
             if len(pcm_out) == 0:
                 continue
@@ -547,6 +717,7 @@ def audio_worker(state: AudioState, port: int, dev_id: int, cli_log: bool = Fals
                 pkts = 0
                 last_log = now
     finally:
+        loopback.stop()
         winmm.waveOutReset(hwo)
         for h in hdrs:
             winmm.waveOutUnprepareHeader(hwo, ctypes.byref(h), ctypes.sizeof(h))
@@ -790,6 +961,24 @@ def launch_gui(state: AudioState, port: int):
         highlightthickness=1, highlightbackground=BORDER, command=on_recal,
     ).pack(side="left")
 
+    def on_aec():
+        with state.lock:
+            state.aec = not state.aec
+            a = state.aec
+        btn_aec.config(
+            text="[AEC: ON]" if a else "[AEC: OFF]",
+            bg=ACCENT if a else ACCENT_DIM,
+            fg=BG if a else TEXT,
+        )
+
+    btn_aec = tk.Button(
+        act_row, text="[AEC: ON]" if state.aec else "[AEC: OFF]", relief="flat",
+        bg=ACCENT if state.aec else ACCENT_DIM, fg=BG if state.aec else TEXT,
+        font=("Consolas", 9, "bold"), padx=10, pady=5, bd=0,
+        highlightthickness=1, highlightbackground=BORDER, command=on_aec,
+    )
+    btn_aec.pack(side="left", padx=(8, 0))
+
     btn_mute = tk.Button(
         act_row, text="[MUTE]", relief="flat", bg=ACCENT_DIM, fg=TEXT,
         font=("Consolas", 9, "bold"), padx=14, pady=5, bd=0,
@@ -866,6 +1055,7 @@ def main():
     ap.add_argument("--latency", choices=["ultra", "low", "balanced", "smooth"], default="balanced")
     ap.add_argument("--agc", type=float, default=3.0, help="AGC max boost 1.0..8.0 (1.0 disables)")
     ap.add_argument("--algo", choices=["gtcrn", "rnnoise", "wiener", "raw"], default="gtcrn")
+    ap.add_argument("--no-aec", action="store_true", help="Disable WASAPI loopback echo cancellation")
     ap.add_argument("--no-gui", action="store_true")
     args = ap.parse_args()
 
@@ -876,6 +1066,7 @@ def main():
         latency_mode=args.latency,
         agc_max=args.agc,
         algo=args.algo,
+        aec=not args.no_aec,
     )
 
     t = threading.Thread(
