@@ -570,7 +570,7 @@ def launch_gui(state: AudioState, port: int):
 
     root = tk.Tk()
     root.title("LMC-OS // 07 PC MIC")
-    root.geometry("472x536")
+    root.geometry("472x568")
     root.resizable(False, False)
     root.configure(bg=BG)
 
@@ -627,20 +627,71 @@ def launch_gui(state: AudioState, port: int):
         val_lbl = tk.Label(top, text=fmt_fn(init_val), fg=ACCENT, bg=CARD, font=("Consolas", 9, "bold"))
         val_lbl.pack(side="right")
 
-        def _cb(v):
-            fv = float(v)
-            val_lbl.config(text=fmt_fn(fv))
-            on_change(fv)
+        bar_row = tk.Frame(row, bg=CARD)
+        bar_row.pack(fill="x", pady=(3, 0))
+        cur_val = [float(init_val)]
 
-        sc = tk.Scale(
-            row, from_=frm, to=to, resolution=res, orient="horizontal",
-            showvalue=False, bg=CARD, fg=ACCENT, troughcolor=BG,
-            highlightthickness=0, activebackground=ACCENT, sliderrelief="flat",
-            bd=0, width=10, command=_cb,
+        cv = tk.Canvas(
+            bar_row, height=18, bg=BG, highlightbackground=BORDER,
+            highlightthickness=1, cursor="hand2",
         )
-        sc.set(init_val)
-        sc.pack(fill="x", pady=(2, 0))
-        return sc
+
+        def redraw(_ev=None):
+            cv.delete("all")
+            w_px = cv.winfo_width()
+            if w_px < 20:
+                w_px = 360
+            frac = max(0.0, min(1.0, (cur_val[0] - frm) / (to - frm)))
+            fill_x = int(round(frac * (w_px - 4))) + 2
+            # Subtle 10-tick VFD scale grid
+            for t in range(1, 10):
+                tx = int((w_px * t) / 10)
+                cv.create_line(tx, 2, tx, 16, fill="#0D252E")
+            # Bright VFD filled bar + high-contrast thumb cursor
+            if fill_x > 2:
+                cv.create_rectangle(2, 3, fill_x, 15, fill=ACCENT, width=0)
+            cx = max(4, min(w_px - 4, fill_x))
+            cv.create_rectangle(cx - 2, 1, cx + 2, 17, fill="#FFFFFF", outline=BG, width=1)
+
+        def apply_val(v):
+            snapped = round(max(frm, min(to, v)) / res) * res
+            snapped = round(snapped, 4)
+            cur_val[0] = snapped
+            val_lbl.config(text=fmt_fn(snapped))
+            on_change(snapped)
+            redraw()
+
+        def on_drag(ev):
+            w_px = max(20, cv.winfo_width())
+            frac = max(0.0, min(1.0, (ev.x - 2) / (w_px - 4)))
+            apply_val(frm + frac * (to - frm))
+
+        def on_wheel(ev):
+            step = res if ev.delta > 0 else -res
+            apply_val(cur_val[0] + step)
+
+        tk.Button(
+            bar_row, text="-", relief="flat", bg=ACCENT_DIM, fg=ACCENT,
+            font=("Consolas", 9, "bold"), width=2, bd=0,
+            highlightthickness=1, highlightbackground=BORDER,
+            command=lambda: apply_val(cur_val[0] - res),
+        ).pack(side="left", padx=(0, 4))
+
+        cv.pack(side="left", fill="x", expand=True)
+
+        tk.Button(
+            bar_row, text="+", relief="flat", bg=ACCENT_DIM, fg=ACCENT,
+            font=("Consolas", 9, "bold"), width=2, bd=0,
+            highlightthickness=1, highlightbackground=BORDER,
+            command=lambda: apply_val(cur_val[0] + res),
+        ).pack(side="left", padx=(4, 0))
+
+        cv.bind("<Button-1>", on_drag)
+        cv.bind("<B1-Motion>", on_drag)
+        cv.bind("<MouseWheel>", on_wheel)
+        cv.bind("<Configure>", redraw)
+        root.after(40, redraw)
+        return cv
 
     def set_denoise(v):
         with state.lock:
