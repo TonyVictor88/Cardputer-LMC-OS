@@ -424,6 +424,22 @@ def launch_gui(state: AudioState, port: int):
     root.resizable(False, False)
     root.configure(bg=BG)
 
+    # Exact 24x24 Cardputer '07 PC MIC' icon for titlebar & taskbar
+    icon_img = tk.PhotoImage(width=24, height=24)
+    icon_img.put(BG, to=(0, 0, 24, 24))
+    for rx, ry, rw, rh, col in (
+        (9, 3, 6, 10, ACCENT),
+        (11, 5, 2, 6, BG),
+        (7, 10, 2, 4, ACCENT),
+        (15, 10, 2, 4, ACCENT),
+        (8, 14, 8, 2, ACCENT),
+        (11, 16, 2, 3, ACCENT),
+        (8, 19, 8, 2, ACCENT),
+    ):
+        icon_img.put(col, to=(rx, ry, rx + rw, ry + rh))
+    icon_big = icon_img.zoom(2, 2)
+    root.iconphoto(True, icon_big, icon_img)
+
     # Header (1px VFD bar)
     hdr = tk.Frame(root, bg=BG)
     hdr.pack(fill="x", padx=14, pady=(12, 6))
