@@ -10,13 +10,28 @@ import collections
 import ctypes
 import ctypes.wintypes as w
 import math
+import os
 import socket
 import struct
+import sys
 import threading
 import time
 
 import numpy as np
+import onnxruntime as ort
 from pyrnnoise import RNNoise
+
+ALGO_LABELS = {
+    "gtcrn": "GTCRN",
+    "rnnoise": "RNNoise",
+    "wiener": "WIENER",
+    "raw": "RAW",
+}
+
+
+def resolve_resource(rel_path):
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, rel_path)
 
 winmm = ctypes.windll.winmm
 CALLBACK_NULL = 0x00000000
@@ -81,7 +96,7 @@ def find_vbcable_device():
 class AudioState:
     """Thread-safe shared parameters and live telemetry between DSP thread and UI."""
 
-    def __init__(self, gain=5.0, denoise=1.0, gate_db=-42.0, latency_mode="balanced", muted=False, agc_max=3.0):
+    def __init__(self, gain=5.0, denoise=1.0, gate_db=-42.0, latency_mode="balanced", muted=False, agc_max=3.0, algo="gtcrn"):
         self.lock = threading.Lock()
         self.gain = float(gain)
         self.denoise = float(denoise)
@@ -89,6 +104,7 @@ class AudioState:
         self.latency_mode = latency_mode if latency_mode in LATENCY_PRESETS else "balanced"
         self.muted = bool(muted)
         self.agc_max = float(agc_max)
+        self.algo = algo if algo in ALGO_LABELS else "gtcrn"
         self.recalibrate = True
 
         self.running = True
@@ -105,11 +121,13 @@ class AudioState:
 
 
 class DspProcessor:
-    """MicYou-style PC DSP chain: 80Hz HPF -> RNNoise Neural NS+VAD -> Gain -> Gate -> Soft-Limiter."""
+    """Multi-engine PC DSP chain: GTCRN (16kHz ONNX) / RNNoise / Wiener 50%-OLA / Raw."""
+
+    WIN_LEN = 512
+    HOP = 256
 
     def __init__(self):
         self.rn = RNNoise(sample_rate=16000)
-        # 1st-order 80Hz high-pass state (alpha = 0.969 @ 16kHz)
         self.hp_prev_x = 0.0
         self.hp_prev_y = 0.0
         self.dry_tail = np.zeros(0, dtype=np.float64)
@@ -117,10 +135,42 @@ class DspProcessor:
         self.hangover = 0
         self.last_vad = 0.0
         self.agc_gain = 1.0
+        self.active_algo = "gtcrn"
+
+        # 50%-OLA sqrt-Hann window shared by GTCRN & Wiener
+        n = np.arange(self.WIN_LEN, dtype=np.float32)
+        self.win = np.sqrt(0.5 * (1.0 - np.cos(2.0 * np.pi * n / self.WIN_LEN)))
+        self.in_buf = np.zeros(self.WIN_LEN, dtype=np.float32)
+        self.ola_buf = np.zeros(self.WIN_LEN, dtype=np.float32)
+
+        # GTCRN ONNX session
+        gtcrn_path = resolve_resource(os.path.join("models", "gtcrn_simple.onnx"))
+        self.gtcrn_sess = None
+        if os.path.exists(gtcrn_path):
+            opts = ort.SessionOptions()
+            opts.intra_op_num_threads = 1
+            opts.inter_op_num_threads = 1
+            self.gtcrn_sess = ort.InferenceSession(gtcrn_path, sess_options=opts, providers=["CPUExecutionProvider"])
+        self.g_conv = np.zeros((2, 1, 16, 16, 33), dtype=np.float32)
+        self.g_tra = np.zeros((2, 3, 1, 1, 16), dtype=np.float32)
+        self.g_inter = np.zeros((2, 1, 33, 16), dtype=np.float32)
+
+        # Wiener spectral state
+        n_bins = self.WIN_LEN // 2 + 1
+        self.w_noise = np.full(n_bins, 1e4, dtype=np.float64)
+        self.w_gain = np.ones(n_bins, dtype=np.float64)
+        self.w_calib = 12
 
     def reset_noise(self):
         self.rn = RNNoise(sample_rate=16000)
         self.dry_tail = np.zeros(0, dtype=np.float64)
+        self.in_buf.fill(0.0)
+        self.ola_buf.fill(0.0)
+        self.g_conv.fill(0.0)
+        self.g_tra.fill(0.0)
+        self.g_inter.fill(0.0)
+        self.w_calib = 12
+        self.w_gain.fill(0.2)
 
     def _hpf_80hz(self, x_f64):
         out = np.empty_like(x_f64)
@@ -137,43 +187,109 @@ class DspProcessor:
         self.hp_prev_y = py
         return out
 
-    def process_frame(self, pcm_i16, gain, denoise_strength, gate_db, muted, recalibrate, agc_max=4.0):
-        if recalibrate:
+    def _run_gtcrn_hop(self, hop_f32):
+        self.in_buf[:self.HOP] = self.in_buf[self.HOP:]
+        self.in_buf[self.HOP:] = hop_f32 / 32768.0
+        if self.gtcrn_sess is None:
+            return hop_f32.astype(np.float64)
+        spec = np.fft.rfft(self.in_buf * self.win)
+        mix = np.stack([spec.real, spec.imag], axis=-1)[None, :, None, :].astype(np.float32)
+        enh, self.g_conv, self.g_tra, self.g_inter = self.gtcrn_sess.run(
+            None,
+            {"mix": mix, "conv_cache": self.g_conv, "tra_cache": self.g_tra, "inter_cache": self.g_inter},
+        )
+        ec = enh[0, :, 0, 0] + 1j * enh[0, :, 0, 1]
+        recon = np.fft.irfft(ec, n=self.WIN_LEN).astype(np.float32) * self.win
+        self.ola_buf += recon
+        out_hop = self.ola_buf[:self.HOP].copy()
+        self.ola_buf[:self.HOP] = self.ola_buf[self.HOP:]
+        self.ola_buf[self.HOP:] = 0.0
+        return out_hop.astype(np.float64) * 32768.0
+
+    def _run_wiener_hop(self, hop_f64, strength):
+        self.in_buf[:self.HOP] = self.in_buf[self.HOP:]
+        self.in_buf[self.HOP:] = hop_f64.astype(np.float32)
+        spec = np.fft.rfft(self.in_buf.astype(np.float64) * self.win)
+        if strength > 0.01:
+            mag2 = (spec.real * spec.real) + (spec.imag * spec.imag)
+            if self.w_calib > 0:
+                self.w_noise = mag2.copy() if self.w_calib == 12 else (0.75 * self.w_noise + 0.25 * mag2)
+                self.w_calib -= 1
+            else:
+                te = float(np.sum(mag2[3:]))
+                ne = float(np.sum(self.w_noise[3:])) + 1e-9
+                if te / ne < 2.2:
+                    self.w_noise = 0.92 * self.w_noise + 0.08 * mag2
+                else:
+                    self.w_noise = np.minimum(self.w_noise, 0.996 * self.w_noise + 0.004 * mag2)
+            alpha = 1.0 + 2.6 * strength
+            floor = 0.14 * (1.0 - 0.85 * strength)
+            gi = np.maximum(floor, 1.0 - alpha * (self.w_noise / (mag2 + 1e-9)))
+            self.w_gain = 0.55 * self.w_gain + 0.45 * gi
+            gp = np.pad(self.w_gain, (1, 1), mode="edge")
+            gf = 0.25 * gp[:-2] + 0.50 * gp[1:-1] + 0.25 * gp[2:]
+            spec *= gf
+        recon = np.fft.irfft(spec, n=self.WIN_LEN) * self.win
+        self.ola_buf += recon.astype(np.float32)
+        out_hop = self.ola_buf[:self.HOP].copy()
+        self.ola_buf[:self.HOP] = self.ola_buf[self.HOP:]
+        self.ola_buf[self.HOP:] = 0.0
+        return out_hop.astype(np.float64)
+
+    def process_frame(self, pcm_i16, gain, denoise_strength, gate_db, muted, recalibrate, agc_max=3.0, algo="gtcrn"):
+        if recalibrate or algo != self.active_algo:
             self.reset_noise()
+            self.active_algo = algo
 
         x = pcm_i16.astype(np.float64)
         in_rms = float(np.sqrt(np.mean(x * x)) + 1e-9)
         in_db = 20.0 * math.log10(in_rms / 32768.0)
 
         x_hp = self._hpf_80hz(x)
-        x_hp_i16 = np.clip(x_hp, -32768.0, 32767.0).astype(np.int16)
 
-        # Keep dry buffer aligned with RNNoise's 160-sample (10ms) subframe output
-        self.dry_tail = np.concatenate((self.dry_tail, x_hp))
-
-        wet_chunks = []
-        vad_max = 0.0
-        for prob, out_sub in self.rn.denoise_chunk(x_hp_i16, partial=False):
-            p = float(prob.flat[0])
-            if p > vad_max:
-                vad_max = p
-            wet_chunks.append(out_sub.reshape(-1).astype(np.float64))
-
-        if not wet_chunks:
-            return np.zeros(0, dtype=np.int16), in_db, -90.0, False
-
-        wet = np.concatenate(wet_chunks)
-        n_out = len(wet)
-        dry = self.dry_tail[:n_out]
-        self.dry_tail = self.dry_tail[n_out:]
-        self.last_vad = 0.4 * self.last_vad + 0.6 * vad_max
+        if algo == "rnnoise":
+            x_hp_i16 = np.clip(x_hp, -32768.0, 32767.0).astype(np.int16)
+            self.dry_tail = np.concatenate((self.dry_tail, x_hp))
+            wet_chunks = []
+            vad_max = 0.0
+            for prob, out_sub in self.rn.denoise_chunk(x_hp_i16, partial=False):
+                p = float(prob.flat[0])
+                if p > vad_max:
+                    vad_max = p
+                wet_chunks.append(out_sub.reshape(-1).astype(np.float64))
+            if not wet_chunks:
+                return np.zeros(0, dtype=np.int16), in_db, -90.0, False
+            wet = np.concatenate(wet_chunks)
+            n_out = len(wet)
+            dry = self.dry_tail[:n_out]
+            self.dry_tail = self.dry_tail[n_out:]
+            self.last_vad = 0.4 * self.last_vad + 0.6 * vad_max
+            y = dry * (1.0 - denoise_strength) + wet * denoise_strength
+        elif algo == "gtcrn":
+            wet_parts = []
+            for off in range(0, len(x_hp), self.HOP):
+                hop = x_hp[off:off + self.HOP]
+                if len(hop) < self.HOP:
+                    hop = np.pad(hop, (0, self.HOP - len(hop)))
+                wet_parts.append(self._run_gtcrn_hop(hop.astype(np.float32))[:len(x_hp) - off])
+            wet = np.concatenate(wet_parts)[:len(x_hp)]
+            self.last_vad = 0.6
+            y = x_hp * (1.0 - denoise_strength) + wet * denoise_strength
+        elif algo == "wiener":
+            wet_parts = []
+            for off in range(0, len(x_hp), self.HOP):
+                hop = x_hp[off:off + self.HOP]
+                if len(hop) < self.HOP:
+                    hop = np.pad(hop, (0, self.HOP - len(hop)))
+                wet_parts.append(self._run_wiener_hop(hop, denoise_strength)[:len(x_hp) - off])
+            y = np.concatenate(wet_parts)[:len(x_hp)]
+            self.last_vad = 0.6
+        else:  # "raw"
+            y = x_hp.copy()
+            self.last_vad = 0.6
 
         if muted:
-            return np.zeros(n_out, dtype=np.int16), in_db, -90.0, False
-
-        # Pure RNNoise output at 100% slider (no dry hiss leak while speaking);
-        # native 16kHz waveOut keeps natural voice timbre without electronic artifacts
-        y = dry * (1.0 - denoise_strength) + wet * denoise_strength
+            return np.zeros(len(y), dtype=np.int16), in_db, -90.0, False
 
         # Smooth AGC BEFORE manual gain (normalizes pre-gain speech toward 2500 RMS,
         # so manual MIC GAIN slider always scales output volume directly without AGC fighting it)
@@ -191,10 +307,10 @@ class DspProcessor:
         clean_rms = float(np.sqrt(np.mean(y * y)) + 1e-9)
         clean_db = 20.0 * math.log10(clean_rms / 32768.0)
 
-        # Dual VAD + dB noise gate: require BOTH neural speech VAD and dB threshold
+        # Dual VAD + dB noise gate (RNNoise uses neural VAD+dB; GTCRN/Wiener/Raw use clean_db)
         gate_open = True
         if gate_db > -64.5:
-            vad_ok = (self.last_vad >= 0.38) if denoise_strength >= 0.2 else True
+            vad_ok = (self.last_vad >= 0.38) if (algo == "rnnoise" and denoise_strength >= 0.2) else True
             speech_detected = (clean_db >= gate_db) and vad_ok
             if speech_detected:
                 self.hangover = 8
@@ -397,12 +513,13 @@ def audio_worker(state: AudioState, port: int, dev_id: int, cli_log: bool = Fals
                 gate_db = state.gate_db
                 muted = state.muted
                 agc_max = state.agc_max
+                algo = state.algo
                 recal = state.recalibrate
                 state.recalibrate = False
 
             pcm_in = np.frombuffer(raw[:n_samp * 2], dtype="<i2")
             pcm_out, in_db, out_db, gate_open = dsp.process_frame(
-                pcm_in, gain, denoise, gate_db, muted, recal, agc_max
+                pcm_in, gain, denoise, gate_db, muted, recal, agc_max, algo
             )
             if len(pcm_out) == 0:
                 continue
@@ -453,7 +570,7 @@ def launch_gui(state: AudioState, port: int):
 
     root = tk.Tk()
     root.title("LMC-OS // 07 PC MIC")
-    root.geometry("472x500")
+    root.geometry("472x536")
     root.resizable(False, False)
     root.configure(bg=BG)
 
@@ -541,10 +658,36 @@ def launch_gui(state: AudioState, port: int):
         with state.lock:
             state.agc_max = v
 
-    add_slider(card_ctrl, "AI 降噪强度 [RNNOISE]", 0, 100, 5, int(state.denoise * 100), lambda v: f"{int(v)}%", set_denoise)
+    add_slider(card_ctrl, "AI 降噪强度 [DENOISE]", 0, 100, 5, int(state.denoise * 100), lambda v: f"{int(v)}%", set_denoise)
     add_slider(card_ctrl, "噪声门阈值 [NOISE GATE]", -65, -15, 1, state.gate_db, lambda v: "OFF" if v <= -64.5 else f"{int(v)} dB", set_gate)
     add_slider(card_ctrl, "麦克风增益 [GAIN]", 1.0, 30.0, 0.5, state.gain, lambda v: f"{v:.1f}x", set_gain)
     add_slider(card_ctrl, "自动增益强度 [AGC BOOST]", 1.0, 8.0, 0.5, state.agc_max, lambda v: "OFF" if v <= 1.05 else f"{v:.1f}x", set_agc_max)
+
+    # Algorithm Engine Selector (inverted VFD glow when selected)
+    eng_row = tk.Frame(card_ctrl, bg=CARD)
+    eng_row.pack(fill="x", padx=10, pady=(6, 4))
+    tk.Label(eng_row, text="ENGINE", fg=TEXT, bg=CARD, font=("Consolas", 9, "bold")).pack(side="left")
+
+    eng_btns = {}
+
+    def select_algo(algo):
+        with state.lock:
+            state.algo = algo
+        for k, btn in eng_btns.items():
+            if k == algo:
+                btn.config(bg=ACCENT, fg=BG)
+            else:
+                btn.config(bg=ACCENT_DIM, fg=TEXT)
+
+    for key in ("raw", "wiener", "rnnoise", "gtcrn"):
+        b = tk.Button(
+            eng_row, text=ALGO_LABELS[key], relief="flat", font=("Consolas", 9, "bold"),
+            padx=8, pady=2, bd=0, highlightthickness=1, highlightbackground=BORDER,
+            command=lambda k=key: select_algo(k),
+        )
+        b.pack(side="right", padx=3)
+        eng_btns[key] = b
+    select_algo(state.algo)
 
     # Latency Mode Buttons (inverted VFD glow when selected)
     lat_row = tk.Frame(card_ctrl, bg=CARD)
@@ -671,6 +814,7 @@ def main():
     ap.add_argument("--gate", type=float, default=-42.0, help="Noise gate threshold in dBFS (-65 disables)")
     ap.add_argument("--latency", choices=["ultra", "low", "balanced", "smooth"], default="balanced")
     ap.add_argument("--agc", type=float, default=3.0, help="AGC max boost 1.0..8.0 (1.0 disables)")
+    ap.add_argument("--algo", choices=["gtcrn", "rnnoise", "wiener", "raw"], default="gtcrn")
     ap.add_argument("--no-gui", action="store_true")
     args = ap.parse_args()
 
@@ -680,6 +824,7 @@ def main():
         gate_db=args.gate,
         latency_mode=args.latency,
         agc_max=args.agc,
+        algo=args.algo,
     )
 
     t = threading.Thread(
