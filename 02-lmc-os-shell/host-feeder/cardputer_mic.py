@@ -261,11 +261,17 @@ class AecProcessor:
             # Gentle leakage prevents weight drift
             self.w *= 0.998
 
-            # Soft residual echo post-filter
+            # Soft residual echo post-filter + strict energy clamp:
+            # AEC may only attenuate mic signal Y, never inject phantom far-end audio when mic is silent
             echo_p = np.abs(E_hat) ** 2
             err_p = np.abs(E) ** 2 + 1e-8
             g_res = np.maximum(0.18, 1.0 - 0.80 * (echo_p / (err_p + echo_p)))
             E *= g_res
+            y_mag = np.abs(Y)
+            e_mag = np.abs(E) + 1e-12
+            over = e_mag > y_mag
+            if np.any(over):
+                E[over] *= (y_mag[over] / e_mag[over])
         else:
             E = Y
 
