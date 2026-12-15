@@ -80,7 +80,7 @@ def find_vbcable_device():
 class AudioState:
     """Thread-safe shared parameters and live telemetry between DSP thread and UI."""
 
-    def __init__(self, gain=8.0, denoise=1.0, gate_db=-42.0, latency_mode="low", muted=False, agc=True):
+    def __init__(self, gain=12.0, denoise=1.0, gate_db=-42.0, latency_mode="low", muted=False, agc=True):
         self.lock = threading.Lock()
         self.gain = float(gain)
         self.denoise = float(denoise)
@@ -174,12 +174,12 @@ class DspProcessor:
         y = dry * (1.0 - denoise_strength) + wet * denoise_strength
         y *= gain
 
-        # Smooth AGC (only boosts active speech up toward ~11000 RMS, never boosts silence)
-        if agc_enabled and self.last_vad >= 0.30:
+        # Smooth AGC (boosts active speech up toward 16000 RMS like MicYou, never boosts silence)
+        if agc_enabled and self.last_vad >= 0.25:
             cur_rms = float(np.sqrt(np.mean(y * y)) + 1e-9)
-            if cur_rms > 150.0:
-                desired = min(4.0, max(0.7, 11000.0 / cur_rms))
-                rate = 0.15 if desired < self.agc_gain else 0.06
+            if cur_rms > 120.0:
+                desired = min(6.0, max(0.7, 16000.0 / cur_rms))
+                rate = 0.25 if desired < self.agc_gain else 0.14
                 self.agc_gain = (1.0 - rate) * self.agc_gain + rate * desired
         elif not agc_enabled:
             self.agc_gain = 1.0
@@ -499,7 +499,7 @@ def launch_gui(state: AudioState, port: int):
 
     add_slider(card_ctrl, "DENOISE  [RNNOISE AI]", 0, 100, 5, int(state.denoise * 100), lambda v: f"{int(v)}%", set_denoise)
     add_slider(card_ctrl, "NOISE GATE [THRESHOLD]", -65, -15, 1, state.gate_db, lambda v: "OFF" if v <= -64.5 else f"{int(v)} dB", set_gate)
-    add_slider(card_ctrl, "MIC GAIN [AGC+LIMIT]", 1.0, 20.0, 0.5, state.gain, lambda v: f"{v:.1f}x", set_gain)
+    add_slider(card_ctrl, "MIC GAIN [AGC+LIMIT]", 1.0, 30.0, 0.5, state.gain, lambda v: f"{v:.1f}x", set_gain)
 
     # Latency Mode Buttons (inverted VFD glow when selected)
     lat_row = tk.Frame(card_ctrl, bg=CARD)
@@ -639,7 +639,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=19890)
     ap.add_argument("--device", type=int, default=-1)
-    ap.add_argument("--gain", type=float, default=8.0)
+    ap.add_argument("--gain", type=float, default=12.0)
     ap.add_argument("--denoise", type=float, default=1.0, help="0.0..1.0 RNNoise neural denoise strength")
     ap.add_argument("--gate", type=float, default=-42.0, help="Noise gate threshold in dBFS (-65 disables)")
     ap.add_argument("--latency", choices=["low", "balanced", "stable"], default="low")
