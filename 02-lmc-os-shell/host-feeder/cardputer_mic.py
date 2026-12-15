@@ -23,9 +23,9 @@ CALLBACK_NULL = 0x00000000
 WHDR_DONE = 0x00000001
 
 LATENCY_PRESETS = {
-    "low": (1, 2, "极低 32ms"),
-    "balanced": (2, 4, "均衡 64ms"),
-    "stable": (4, 7, "抗抖动 128ms"),
+    "low": (2, 5, "低延迟 ~50ms"),
+    "balanced": (3, 7, "均衡 ~90ms"),
+    "stable": (5, 10, "抗抖动 ~150ms"),
 }
 
 
@@ -80,13 +80,14 @@ def find_vbcable_device():
 class AudioState:
     """Thread-safe shared parameters and live telemetry between DSP thread and UI."""
 
-    def __init__(self, gain=5.0, denoise=1.0, gate_db=-40.0, latency_mode="low", muted=False):
+    def __init__(self, gain=8.0, denoise=1.0, gate_db=-42.0, latency_mode="low", muted=False, agc=True):
         self.lock = threading.Lock()
         self.gain = float(gain)
         self.denoise = float(denoise)
         self.gate_db = float(gate_db)
         self.latency_mode = latency_mode if latency_mode in LATENCY_PRESETS else "low"
         self.muted = bool(muted)
+        self.agc = bool(agc)
         self.recalibrate = True
 
         self.running = True
@@ -114,6 +115,7 @@ class DspProcessor:
         self.gate_env = 0.0
         self.hangover = 0
         self.last_vad = 0.0
+        self.agc_gain = 1.0
 
     def reset_noise(self):
         self.rn = RNNoise(sample_rate=16000)
@@ -134,7 +136,7 @@ class DspProcessor:
         self.hp_prev_y = py
         return out
 
-    def process_frame(self, pcm_i16, gain, denoise_strength, gate_db, muted, recalibrate):
+    def process_frame(self, pcm_i16, gain, denoise_strength, gate_db, muted, recalibrate, agc_enabled=True):
         if recalibrate:
             self.reset_noise()
 
@@ -172,22 +174,33 @@ class DspProcessor:
         y = dry * (1.0 - denoise_strength) + wet * denoise_strength
         y *= gain
 
+        # Smooth AGC (only boosts active speech up toward ~11000 RMS, never boosts silence)
+        if agc_enabled and self.last_vad >= 0.30:
+            cur_rms = float(np.sqrt(np.mean(y * y)) + 1e-9)
+            if cur_rms > 150.0:
+                desired = min(4.0, max(0.7, 11000.0 / cur_rms))
+                rate = 0.15 if desired < self.agc_gain else 0.06
+                self.agc_gain = (1.0 - rate) * self.agc_gain + rate * desired
+        elif not agc_enabled:
+            self.agc_gain = 1.0
+        y *= self.agc_gain
+
         clean_rms = float(np.sqrt(np.mean(y * y)) + 1e-9)
         clean_db = 20.0 * math.log10(clean_rms / 32768.0)
 
-        # Dual VAD + dB noise gate (like MicYou PureVox + VAD)
+        # Dual VAD + dB noise gate with generous hangover so syllables never chop
         gate_open = True
         if gate_db > -64.5:
-            speech_detected = (clean_db >= gate_db) and (self.last_vad >= 0.25 or denoise_strength < 0.15)
+            speech_detected = (clean_db >= gate_db) or (self.last_vad >= 0.45 and clean_db >= gate_db - 10.0)
             if speech_detected:
-                self.hangover = 6  # ~192ms hangover
-                self.gate_env = min(1.0, self.gate_env + 0.70)
+                self.hangover = 10  # ~320ms hangover
+                self.gate_env = min(1.0, self.gate_env + 0.80)
             elif self.hangover > 0:
                 self.hangover -= 1
                 self.gate_env = min(1.0, self.gate_env + 0.35)
             else:
                 gate_open = False
-                self.gate_env = max(0.0, self.gate_env * 0.70 - 0.03)
+                self.gate_env = max(0.0, self.gate_env * 0.72 - 0.02)
             y *= self.gate_env
         else:
             self.gate_env = 1.0
@@ -321,6 +334,7 @@ def audio_worker(state: AudioState, port: int, dev_id: int, cli_log: bool = Fals
                 gate_db = state.gate_db
                 lat_mode = state.latency_mode
                 muted = state.muted
+                agc_on = state.agc
                 recal = state.recalibrate
                 state.recalibrate = False
 
@@ -328,7 +342,7 @@ def audio_worker(state: AudioState, port: int, dev_id: int, cli_log: bool = Fals
 
             pcm_in = np.frombuffer(raw[:n_samp * 2], dtype="<i2")
             pcm_out, in_db, out_db, gate_open = dsp.process_frame(
-                pcm_in, gain, denoise, gate_db, muted, recal
+                pcm_in, gain, denoise, gate_db, muted, recal, agc_on
             )
             if len(pcm_out) == 0:
                 continue
@@ -341,19 +355,15 @@ def audio_worker(state: AudioState, port: int, dev_id: int, cli_log: bool = Fals
                 else:
                     continue
 
-            # Enforce strict latency cap so Wi-Fi bursts never accumulate lag
-            inflight = count_inflight()
+            # Only trim if backlog genuinely exceeds max_inflight (prevents Wi-Fi burst stutter)
             dropped = 0
-            while len(jitter) + inflight > max_inflight and len(jitter) > 1:
+            while jitter and (count_inflight() + len(jitter) > max_inflight):
                 jitter.popleft()
                 dropped += 1
 
             while jitter:
-                if count_inflight() >= max_inflight:
-                    jitter.popleft()
-                    dropped += 1
-                    continue
-                flush_frame(jitter.popleft())
+                if not flush_frame(jitter.popleft()):
+                    break
 
             frame_ms = (n_samp / 16000.0) * 1000.0
             cur_inflight = count_inflight()
@@ -489,7 +499,7 @@ def launch_gui(state: AudioState, port: int):
 
     add_slider(card_ctrl, "DENOISE  [RNNOISE AI]", 0, 100, 5, int(state.denoise * 100), lambda v: f"{int(v)}%", set_denoise)
     add_slider(card_ctrl, "NOISE GATE [THRESHOLD]", -65, -15, 1, state.gate_db, lambda v: "OFF" if v <= -64.5 else f"{int(v)} dB", set_gate)
-    add_slider(card_ctrl, "MIC GAIN [SOFT-LIMIT]", 1.0, 10.0, 0.5, state.gain, lambda v: f"{v:.1f}x", set_gain)
+    add_slider(card_ctrl, "MIC GAIN [AGC+LIMIT]", 1.0, 20.0, 0.5, state.gain, lambda v: f"{v:.1f}x", set_gain)
 
     # Latency Mode Buttons (inverted VFD glow when selected)
     lat_row = tk.Frame(card_ctrl, bg=CARD)
@@ -507,7 +517,7 @@ def launch_gui(state: AudioState, port: int):
             else:
                 btn.config(bg=ACCENT_DIM, fg=TEXT)
 
-    for mode, short_lbl in (("stable", "128ms"), ("balanced", "64ms"), ("low", "32ms")):
+    for mode, short_lbl in (("stable", "150ms"), ("balanced", "90ms"), ("low", "50ms")):
         b = tk.Button(
             lat_row, text=short_lbl, relief="flat", font=("Consolas", 9, "bold"),
             padx=10, pady=2, bd=0, highlightthickness=1, highlightbackground=BORDER,
@@ -540,6 +550,24 @@ def launch_gui(state: AudioState, port: int):
         font=("Consolas", 9, "bold"), padx=12, pady=5, bd=0,
         highlightthickness=1, highlightbackground=BORDER, command=on_recal,
     ).pack(side="left")
+
+    def on_agc():
+        with state.lock:
+            state.agc = not state.agc
+            a = state.agc
+        btn_agc.config(
+            text="[AGC: ON]" if a else "[AGC: OFF]",
+            bg=ACCENT if a else ACCENT_DIM,
+            fg=BG if a else TEXT,
+        )
+
+    btn_agc = tk.Button(
+        act_row, text="[AGC: ON]" if state.agc else "[AGC: OFF]", relief="flat",
+        bg=ACCENT if state.agc else ACCENT_DIM, fg=BG if state.agc else TEXT,
+        font=("Consolas", 9, "bold"), padx=10, pady=5, bd=0,
+        highlightthickness=1, highlightbackground=BORDER, command=on_agc,
+    )
+    btn_agc.pack(side="left", padx=(8, 0))
 
     btn_mute = tk.Button(
         act_row, text="[MUTE]", relief="flat", bg=ACCENT_DIM, fg=TEXT,
@@ -611,9 +639,9 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=19890)
     ap.add_argument("--device", type=int, default=-1)
-    ap.add_argument("--gain", type=float, default=5.0)
+    ap.add_argument("--gain", type=float, default=8.0)
     ap.add_argument("--denoise", type=float, default=1.0, help="0.0..1.0 RNNoise neural denoise strength")
-    ap.add_argument("--gate", type=float, default=-40.0, help="Noise gate threshold in dBFS (-65 disables)")
+    ap.add_argument("--gate", type=float, default=-42.0, help="Noise gate threshold in dBFS (-65 disables)")
     ap.add_argument("--latency", choices=["low", "balanced", "stable"], default="low")
     ap.add_argument("--no-gui", action="store_true")
     args = ap.parse_args()
