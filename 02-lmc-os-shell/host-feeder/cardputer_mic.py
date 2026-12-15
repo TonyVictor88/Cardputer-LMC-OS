@@ -656,19 +656,33 @@ def audio_worker(state: AudioState, port: int, dev_id: int, cli_log: bool = Fals
                 cnt += 1
         return cnt
 
+    mon_duck = 1.0
+    was_mon_on = False
+
     def flush_frame(pcm_bytes):
-        nonlocal idx, pkts, mon_idx
+        nonlocal idx, pkts, mon_idx, mon_duck, was_mon_on
         flen = len(pcm_bytes)
         with state.lock:
             mon_on = state.monitor
+        if not mon_on and was_mon_on and hwo_mon is not None:
+            winmm.waveOutReset(hwo_mon)
+            mon_duck = 1.0
+        was_mon_on = mon_on
         if mon_on and hwo_mon is not None:
+            # Anti-feedback protection on monitor output only (CABLE Input stays full level)
+            mon_arr = np.frombuffer(pcm_bytes, dtype="<i2").astype(np.float32)
+            if np.max(np.abs(mon_arr)) > 22000.0:
+                mon_duck = max(0.08, mon_duck * 0.65)
+            else:
+                mon_duck = min(1.0, mon_duck + 0.015)
+            mon_scaled = np.clip(mon_arr * (0.35 * mon_duck), -14000.0, 14000.0).astype("<i2").tobytes()
             for _ in range(POOL):
                 mh = mon_hdrs[mon_idx]
                 mb = mon_bufs[mon_idx]
                 mon_idx = (mon_idx + 1) % POOL
                 if mh.dwFlags & WHDR_DONE:
-                    ctypes.memmove(mb, pcm_bytes, flen)
-                    mh.dwBufferLength = flen
+                    ctypes.memmove(mb, mon_scaled, len(mon_scaled))
+                    mh.dwBufferLength = len(mon_scaled)
                     winmm.waveOutWrite(hwo_mon, ctypes.byref(mh), ctypes.sizeof(mh))
                     break
         for _ in range(POOL):
