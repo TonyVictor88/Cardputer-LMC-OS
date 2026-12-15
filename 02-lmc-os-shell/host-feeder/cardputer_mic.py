@@ -98,7 +98,7 @@ def find_vbcable_device():
 class AudioState:
     """Thread-safe shared parameters and live telemetry between DSP thread and UI."""
 
-    def __init__(self, gain=5.0, denoise=1.0, gate_db=-42.0, latency_mode="balanced", muted=False, agc_max=3.0, algo="gtcrn", aec=True):
+    def __init__(self, gain=5.0, denoise=0.70, gate_db=-42.0, latency_mode="balanced", muted=False, agc_max=3.0, algo="gtcrn", aec=True):
         self.lock = threading.Lock()
         self.gain = float(gain)
         self.denoise = float(denoise)
@@ -272,15 +272,16 @@ class AecProcessor:
             over = e_mag > y_mag
             if np.any(over):
                 E[over] *= (y_mag[over] / e_mag[over])
+            recon = np.fft.irfft(E, n=self.WIN_LEN) * self.win
+            self.ola_buf += recon
+            out_hop = self.ola_buf[:self.HOP].copy()
+            self.ola_buf[:self.HOP] = self.ola_buf[self.HOP:]
+            self.ola_buf[self.HOP:] = 0.0
+            return out_hop * 32768.0
         else:
-            E = Y
-
-        recon = np.fft.irfft(E, n=self.WIN_LEN) * self.win
-        self.ola_buf += recon
-        out_hop = self.ola_buf[:self.HOP].copy()
-        self.ola_buf[:self.HOP] = self.ola_buf[self.HOP:]
-        self.ola_buf[self.HOP:] = 0.0
-        return out_hop * 32768.0
+            # No speaker audio playing: bypass OLA reconstruction for zero coloration
+            self.ola_buf.fill(0.0)
+            return mic_hop
 
 
 class DspProcessor:
@@ -305,6 +306,7 @@ class DspProcessor:
         self.hangover = 0
         self.last_vad = 0.0
         self.agc_gain = 1.0
+        self.prev_y16_end = 0.0
         self.active_algo = "gtcrn"
         self.aec = AecProcessor()
 
@@ -506,11 +508,10 @@ class DspProcessor:
                 self.last_vad = 0.6
                 y16 = dry16 * (1.0 - denoise_strength) + wet * denoise_strength
                 n24_out = (n_gt * 3) // 2
-            y = np.interp(
-                np.linspace(0.0, 1.0, n24_out, endpoint=False),
-                np.linspace(0.0, 1.0, len(y16), endpoint=False),
-                y16,
-            )
+            xp = np.linspace(0.0, float(len(y16)), len(y16) + 1)
+            yp = np.concatenate(([self.prev_y16_end], y16))
+            self.prev_y16_end = float(y16[-1])
+            y = np.interp(np.linspace(0.0, float(len(y16)), n24_out, endpoint=False), xp, yp)
         elif algo == "wiener":
             self.wiener_tail = np.concatenate((self.wiener_tail, x_hp))
             n_wi = (len(self.wiener_tail) // self.HOP_24) * self.HOP_24
@@ -551,14 +552,15 @@ class DspProcessor:
             vad_ok = (self.last_vad >= 0.38) if (algo == "rnnoise" and denoise_strength >= 0.2) else True
             speech_detected = (clean_db >= gate_db) and vad_ok
             if speech_detected:
-                self.hangover = 18  # ~288ms natural word-pause hold
+                self.hangover = 14  # ~224ms hold keeps natural word tail intact
                 self.gate_env = min(1.0, self.gate_env + 0.85)
             elif self.hangover > 0:
                 self.hangover -= 1
                 self.gate_env = min(1.0, self.gate_env + 0.40)
             else:
                 gate_open = False
-                self.gate_env = max(0.0, self.gate_env * 0.78 - 0.015)
+                # Crisp 48ms (3-frame) fade avoids lingering robotic NN tail
+                self.gate_env = max(0.0, self.gate_env - 0.34)
             if prev_env != self.gate_env:
                 y *= np.linspace(prev_env, self.gate_env, len(y), dtype=np.float64)
             else:
@@ -1263,7 +1265,7 @@ def main():
     ap.add_argument("--port", type=int, default=19890)
     ap.add_argument("--device", type=int, default=-1)
     ap.add_argument("--gain", type=float, default=5.0)
-    ap.add_argument("--denoise", type=float, default=1.0, help="0.0..1.0 RNNoise neural denoise strength")
+    ap.add_argument("--denoise", type=float, default=0.70, help="0.0..1.0 neural denoise strength")
     ap.add_argument("--gate", type=float, default=-42.0, help="Noise gate threshold in dBFS (-65 disables)")
     ap.add_argument("--latency", choices=["ultra", "low", "balanced", "smooth"], default="balanced")
     ap.add_argument("--agc", type=float, default=3.0, help="AGC max boost 1.0..8.0 (1.0 disables)")
