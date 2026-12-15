@@ -1345,7 +1345,7 @@ static void renderExternal() {
     d.printf("GAIN: %.1fx", g_micGain);
     drawSegmentedBar(d, 90 + ox, 109, 108, 9, (g_micGain - 0.5f) / 2.5f);
     d.setCursor(208 + ox, 110);
-    d.print("16kHz 16b MONO");
+    d.print("24kHz 16b MONO");
 
     d.drawFastVLine(8 + ox, 128, 74, cMain());
     drawSegmentedBar(d, 16 + ox, 128, 288, 9, min(1.0f, g_micRms / 3500.0f));
@@ -1399,7 +1399,7 @@ static void renderExternal() {
       d.printf("GAIN: %.1fx", g_micGain);
       drawSegmentedBar(d, 90 + ox, 109, 108, 9, (g_micGain - 0.5f) / 2.5f);
       d.setCursor(208 + ox, 110);
-      d.printf("16kHz 16b MONO");
+      d.printf("24kHz 16b MONO");
 
       d.drawFastVLine(8 + ox, 128, 74, cMain());
       drawSegmentedBar(d, 16 + ox, 128, 288, 9, min(1.0f, g_micRms / 3500.0f));
