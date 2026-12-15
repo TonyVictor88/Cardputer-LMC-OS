@@ -492,14 +492,27 @@ static void micStreamTask(void* arg) {
   M5Cardputer.Mic.record(g_micPingPong[1], MIC_FRAME_SAMPLES, 16000);
   uint8_t pkt[4 + MIC_FRAME_SAMPLES * 2];
   pkt[0] = 'M'; pkt[1] = 'I'; pkt[2] = 'C'; pkt[3] = '1';
+  IPAddress hostIp;
+  unsigned long lastAckMs = 0;
   while (g_micActive) {
+    int rp = g_micUdp.parsePacket();
+    if (rp >= 4) {
+      uint8_t ack[8];
+      int n = g_micUdp.read(ack, sizeof(ack));
+      if (n >= 4 && ack[0] == 'M' && (ack[1] == 'A' || ack[1] == 'H')) {
+        hostIp = g_micUdp.remoteIP();
+        lastAckMs = millis();
+      }
+    }
     uint8_t rec = M5Cardputer.Mic.isRecording();
     if (rec < 2) {
       const int16_t* src = g_micPingPong[bufIdx];
       bool streamOn = (g_app == 6 && g_inApp) || (g_app == 7 && g_demoFull && g_demoMode == 1) || g_micBg;
       if (streamOn && WiFi.status() == WL_CONNECTED && !g_micMuted) {
         IPAddress dest;
-        if (!(g_state.fwip.length() >= 7 && dest.fromString(g_state.fwip))) {
+        if (hostIp != IPAddress(0, 0, 0, 0) && (millis() - lastAckMs < 10000)) {
+          dest = hostIp;
+        } else if (!(g_state.fwip.length() >= 7 && dest.fromString(g_state.fwip))) {
           dest = IPAddress(255, 255, 255, 255);
         }
         memcpy(pkt + 4, src, MIC_FRAME_SAMPLES * 2);
@@ -546,6 +559,7 @@ static void setDemoMic(bool on) {
     mcfg.sample_rate = 16000;
     M5Cardputer.Mic.config(mcfg);
     if (M5Cardputer.Mic.begin()) {
+      g_micUdp.begin(MIC_UDP_PORT);
       g_micActive = true;
       g_micPktWinMs = millis();
       g_micTxPkts = 0;
@@ -557,6 +571,7 @@ static void setDemoMic(bool on) {
     while (g_micTaskHandle != nullptr && (millis() - t0 < 120)) delay(2);
     t0 = millis();
     while (M5Cardputer.Mic.isRecording() && (millis() - t0 < 80)) delay(1);
+    g_micUdp.stop();
     M5Cardputer.Mic.end();
   }
 }

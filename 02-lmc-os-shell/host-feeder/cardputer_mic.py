@@ -279,8 +279,11 @@ def audio_worker(state: AudioState, port: int, dev_id: int, cli_log: bool = Fals
     pkts = 0
     last_log = time.time()
     last_rx = 0.0
-    jitter = collections.deque()
+    last_ack = 0.0
+    ring_lock = threading.Lock()
+    pcm_ring = bytearray()
     primed = False
+    CHUNK_BYTES = 960  # fixed 30ms (480 samples) steady-state waveOut frames
 
     def count_inflight():
         cnt = 0
@@ -304,14 +307,55 @@ def audio_worker(state: AudioState, port: int, dev_id: int, cli_log: bool = Fals
                 return True
         return False
 
+    def player_loop():
+        nonlocal primed
+        while state.running:
+            with state.lock:
+                lat_mode = state.latency_mode
+            prime_frames, max_inflight, _ = LATENCY_PRESETS[lat_mode]
+            prime_bytes = prime_frames * CHUNK_BYTES
+            max_ring_bytes = max_inflight * CHUNK_BYTES
+
+            with ring_lock:
+                rlen = len(pcm_ring)
+                if not primed:
+                    if rlen >= prime_bytes:
+                        primed = True
+                    else:
+                        rlen = 0
+                if primed and rlen > max_ring_bytes:
+                    excess = ((rlen - max_ring_bytes) // 2) * 2
+                    if excess > 0:
+                        del pcm_ring[:excess]
+                        with state.lock:
+                            state.dropped_pkts += 1
+
+                to_write = None
+                if primed and len(pcm_ring) >= CHUNK_BYTES and count_inflight() < max_inflight:
+                    to_write = bytes(pcm_ring[:CHUNK_BYTES])
+                    del pcm_ring[:CHUNK_BYTES]
+
+            if to_write is not None:
+                flush_frame(to_write)
+                with ring_lock:
+                    cur_ms = (count_inflight() * 30.0) + (len(pcm_ring) / 32.0)
+                with state.lock:
+                    state.latency_ms = cur_ms
+            else:
+                time.sleep(0.005)
+
+    pt = threading.Thread(target=player_loop, daemon=True)
+    pt.start()
+
     try:
         while state.running:
             try:
                 data, addr = sock.recvfrom(2048)
             except socket.timeout:
                 if time.time() - last_rx > 1.2:
-                    primed = False
-                    jitter.clear()
+                    with ring_lock:
+                        primed = False
+                        pcm_ring.clear()
                     with state.lock:
                         state.connected = False
                         state.pkt_rate = 0.0
@@ -327,18 +371,24 @@ def audio_worker(state: AudioState, port: int, dev_id: int, cli_log: bool = Fals
             if n_samp <= 0 or n_samp > 512:
                 continue
 
-            last_rx = time.time()
+            now = time.time()
+            last_rx = now
+            # Send Wi-Fi unicast lock ACK back to Cardputer every 1.5s
+            if now - last_ack >= 1.5:
+                try:
+                    sock.sendto(b"MACK", (addr[0], port))
+                except OSError:
+                    pass
+                last_ack = now
+
             with state.lock:
                 gain = state.gain
                 denoise = state.denoise
                 gate_db = state.gate_db
-                lat_mode = state.latency_mode
                 muted = state.muted
                 agc_on = state.agc
                 recal = state.recalibrate
                 state.recalibrate = False
-
-            prime_frames, max_inflight, _ = LATENCY_PRESETS[lat_mode]
 
             pcm_in = np.frombuffer(raw[:n_samp * 2], dtype="<i2")
             pcm_out, in_db, out_db, gate_open = dsp.process_frame(
@@ -346,45 +396,25 @@ def audio_worker(state: AudioState, port: int, dev_id: int, cli_log: bool = Fals
             )
             if len(pcm_out) == 0:
                 continue
-            pcm_bytes = pcm_out.tobytes()
+            with ring_lock:
+                pcm_ring.extend(pcm_out.tobytes())
 
-            jitter.append(pcm_bytes)
-            if not primed:
-                if len(jitter) >= prime_frames:
-                    primed = True
-                else:
-                    continue
-
-            # Only trim if backlog genuinely exceeds max_inflight (prevents Wi-Fi burst stutter)
-            dropped = 0
-            while jitter and (count_inflight() + len(jitter) > max_inflight):
-                jitter.popleft()
-                dropped += 1
-
-            while jitter:
-                if not flush_frame(jitter.popleft()):
-                    break
-
-            frame_ms = (n_samp / 16000.0) * 1000.0
-            cur_inflight = count_inflight()
             with state.lock:
                 state.connected = True
                 state.peer_ip = addr[0]
                 state.in_db = in_db
                 state.out_db = out_db
                 state.gate_open = gate_open
-                state.latency_ms = cur_inflight * frame_ms
-                state.dropped_pkts += dropped
 
-            now = time.time()
             if now - last_log >= 1.0:
                 rate = pkts / (now - last_log)
                 with state.lock:
                     state.pkt_rate = rate
+                    lat_show = state.latency_ms
                 if cli_log:
                     print(
                         f"[cardputer-mic] {addr[0]} | {rate:.1f} pkt/s | "
-                        f"lat={cur_inflight * frame_ms:.0f}ms | out={out_db:.1f}dB",
+                        f"lat={lat_show:.0f}ms | out={out_db:.1f}dB",
                         flush=True,
                     )
                 pkts = 0
@@ -497,9 +527,9 @@ def launch_gui(state: AudioState, port: int):
         with state.lock:
             state.gain = v
 
-    add_slider(card_ctrl, "DENOISE  [RNNOISE AI]", 0, 100, 5, int(state.denoise * 100), lambda v: f"{int(v)}%", set_denoise)
-    add_slider(card_ctrl, "NOISE GATE [THRESHOLD]", -65, -15, 1, state.gate_db, lambda v: "OFF" if v <= -64.5 else f"{int(v)} dB", set_gate)
-    add_slider(card_ctrl, "MIC GAIN [AGC+LIMIT]", 1.0, 30.0, 0.5, state.gain, lambda v: f"{v:.1f}x", set_gain)
+    add_slider(card_ctrl, "AI 降噪强度 [RNNOISE]", 0, 100, 5, int(state.denoise * 100), lambda v: f"{int(v)}%", set_denoise)
+    add_slider(card_ctrl, "噪声门阈值 [NOISE GATE]", -65, -15, 1, state.gate_db, lambda v: "OFF" if v <= -64.5 else f"{int(v)} dB", set_gate)
+    add_slider(card_ctrl, "麦克风增益 [GAIN+AGC]", 1.0, 30.0, 0.5, state.gain, lambda v: f"{v:.1f}x", set_gain)
 
     # Latency Mode Buttons (inverted VFD glow when selected)
     lat_row = tk.Frame(card_ctrl, bg=CARD)
