@@ -557,6 +557,7 @@ static void setDemoMic(bool on) {
     if (M5Cardputer.Speaker.isEnabled()) M5Cardputer.Speaker.end();
     auto mcfg = M5Cardputer.Mic.config();
     mcfg.sample_rate = 16000;
+    mcfg.over_sampling = 4;
     M5Cardputer.Mic.config(mcfg);
     if (M5Cardputer.Mic.begin()) {
       g_micUdp.begin(MIC_UDP_PORT);

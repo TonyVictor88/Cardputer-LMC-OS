@@ -16,7 +16,6 @@ import threading
 import time
 
 import numpy as np
-import soxr
 from pyrnnoise import RNNoise
 
 winmm = ctypes.windll.winmm
@@ -82,7 +81,7 @@ def find_vbcable_device():
 class AudioState:
     """Thread-safe shared parameters and live telemetry between DSP thread and UI."""
 
-    def __init__(self, gain=12.0, denoise=1.0, gate_db=-42.0, latency_mode="balanced", muted=False, agc_max=4.0):
+    def __init__(self, gain=5.0, denoise=1.0, gate_db=-42.0, latency_mode="balanced", muted=False, agc_max=3.0):
         self.lock = threading.Lock()
         self.gain = float(gain)
         self.denoise = float(denoise)
@@ -119,12 +118,33 @@ class DspProcessor:
         self.hangover = 0
         self.last_vad = 0.0
         self.agc_gain = 1.0
-        self.resampler = soxr.ResampleStream(16000, 48000, 1, dtype="float32", quality="HQ")
+        self.up_prev = np.zeros(3, dtype=np.float64)
 
     def reset_noise(self):
         self.rn = RNNoise(sample_rate=16000)
         self.dry_tail = np.zeros(0, dtype=np.float64)
-        self.resampler = soxr.ResampleStream(16000, 48000, 1, dtype="float32", quality="HQ")
+        self.up_prev = np.zeros(3, dtype=np.float64)
+
+    def _upsample_3x_cubic(self, y):
+        """Zero-latency 4-point Catmull-Rom 16kHz -> 48kHz upsampler (exact 3x samples, 0ms buffer)."""
+        n = len(y)
+        if n == 0:
+            return np.zeros(0, dtype=np.int16)
+        p = np.concatenate((self.up_prev, y, y[-1:]))
+        self.up_prev = y[-3:].copy() if n >= 3 else p[-4:-1].copy()
+        s0, s1, s2, s3 = p[:n], p[1:n + 1], p[2:n + 2], p[3:n + 3]
+        out = np.empty(n * 3, dtype=np.float64)
+        out[0::3] = s1
+        # t = 1/3
+        t1 = 1.0 / 3.0
+        a1 = -0.5 * s0 + 1.5 * s1 - 1.5 * s2 + 0.5 * s3
+        b1 = s0 - 2.5 * s1 + 2.0 * s2 - 0.5 * s3
+        c1 = -0.5 * s0 + 0.5 * s2
+        out[1::3] = ((a1 * t1 + b1) * t1 + c1) * t1 + s1
+        # t = 2/3
+        t2 = 2.0 / 3.0
+        out[2::3] = ((a1 * t2 + b1) * t2 + c1) * t2 + s1
+        return np.clip(out, -32768.0, 32767.0).astype(np.int16)
 
     def _hpf_80hz(self, x_f64):
         out = np.empty_like(x_f64)
@@ -173,16 +193,15 @@ class DspProcessor:
         self.last_vad = 0.4 * self.last_vad + 0.6 * vad_max
 
         if muted:
-            zeros_48k = self.resampler.resample_chunk(np.zeros(n_out, dtype=np.float32), last=False)
-            return np.zeros(len(zeros_48k), dtype=np.int16), in_db, -90.0, False
+            return np.zeros(n_out * 3, dtype=np.int16), in_db, -90.0, False
 
         # Wet/dry mix based on denoise_strength (0.0..1.0)
         y = dry * (1.0 - denoise_strength) + wet * denoise_strength
 
-        # Gentle de-harshing warmth filter (~6.8kHz) to smooth PDM mic metallic edge
+        # Gentle de-harshing warmth filter (~5.5kHz) to smooth PDM mic metallic edge
         lp = self.lp_prev
         for i in range(len(y)):
-            lp = 0.72 * y[i] + 0.28 * lp
+            lp = 0.62 * y[i] + 0.38 * lp
             y[i] = lp
         self.lp_prev = lp
 
@@ -230,9 +249,8 @@ class DspProcessor:
         out_rms = float(np.sqrt(np.mean(y * y)) + 1e-9)
         out_db = 20.0 * math.log10(out_rms / 32768.0)
 
-        # High-quality HQ resample 16kHz -> 48kHz native VB-Cable rate
-        y_48k = self.resampler.resample_chunk(y.astype(np.float32), last=False)
-        out_i16 = np.clip(y_48k, -32768.0, 32767.0).astype(np.int16)
+        # Zero-latency 3x cubic resample 16kHz -> 48kHz native VB-Cable rate
+        out_i16 = self._upsample_3x_cubic(y)
         return out_i16, in_db, out_db, gate_open
 
 
@@ -678,11 +696,11 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=19890)
     ap.add_argument("--device", type=int, default=-1)
-    ap.add_argument("--gain", type=float, default=12.0)
+    ap.add_argument("--gain", type=float, default=5.0)
     ap.add_argument("--denoise", type=float, default=1.0, help="0.0..1.0 RNNoise neural denoise strength")
     ap.add_argument("--gate", type=float, default=-42.0, help="Noise gate threshold in dBFS (-65 disables)")
     ap.add_argument("--latency", choices=["ultra", "low", "balanced", "smooth"], default="balanced")
-    ap.add_argument("--agc", type=float, default=4.0, help="AGC max boost 1.0..8.0 (1.0 disables)")
+    ap.add_argument("--agc", type=float, default=3.0, help="AGC max boost 1.0..8.0 (1.0 disables)")
     ap.add_argument("--no-gui", action="store_true")
     args = ap.parse_args()
 
