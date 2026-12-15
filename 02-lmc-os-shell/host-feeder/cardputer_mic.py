@@ -112,39 +112,15 @@ class DspProcessor:
         # 1st-order 80Hz high-pass state (alpha = 0.969 @ 16kHz)
         self.hp_prev_x = 0.0
         self.hp_prev_y = 0.0
-        self.lp_prev = 0.0
         self.dry_tail = np.zeros(0, dtype=np.float64)
         self.gate_env = 0.0
         self.hangover = 0
         self.last_vad = 0.0
         self.agc_gain = 1.0
-        self.up_prev = np.zeros(3, dtype=np.float64)
 
     def reset_noise(self):
         self.rn = RNNoise(sample_rate=16000)
         self.dry_tail = np.zeros(0, dtype=np.float64)
-        self.up_prev = np.zeros(3, dtype=np.float64)
-
-    def _upsample_3x_cubic(self, y):
-        """Zero-latency 4-point Catmull-Rom 16kHz -> 48kHz upsampler (exact 3x samples, 0ms buffer)."""
-        n = len(y)
-        if n == 0:
-            return np.zeros(0, dtype=np.int16)
-        p = np.concatenate((self.up_prev, y, y[-1:]))
-        self.up_prev = y[-3:].copy() if n >= 3 else p[-4:-1].copy()
-        s0, s1, s2, s3 = p[:n], p[1:n + 1], p[2:n + 2], p[3:n + 3]
-        out = np.empty(n * 3, dtype=np.float64)
-        out[0::3] = s1
-        # t = 1/3
-        t1 = 1.0 / 3.0
-        a1 = -0.5 * s0 + 1.5 * s1 - 1.5 * s2 + 0.5 * s3
-        b1 = s0 - 2.5 * s1 + 2.0 * s2 - 0.5 * s3
-        c1 = -0.5 * s0 + 0.5 * s2
-        out[1::3] = ((a1 * t1 + b1) * t1 + c1) * t1 + s1
-        # t = 2/3
-        t2 = 2.0 / 3.0
-        out[2::3] = ((a1 * t2 + b1) * t2 + c1) * t2 + s1
-        return np.clip(out, -32768.0, 32767.0).astype(np.int16)
 
     def _hpf_80hz(self, x_f64):
         out = np.empty_like(x_f64)
@@ -193,17 +169,12 @@ class DspProcessor:
         self.last_vad = 0.4 * self.last_vad + 0.6 * vad_max
 
         if muted:
-            return np.zeros(n_out * 3, dtype=np.int16), in_db, -90.0, False
+            return np.zeros(n_out, dtype=np.int16), in_db, -90.0, False
 
-        # Wet/dry mix based on denoise_strength (0.0..1.0)
-        y = dry * (1.0 - denoise_strength) + wet * denoise_strength
-
-        # Gentle de-harshing warmth filter (~5.5kHz) to smooth PDM mic metallic edge
-        lp = self.lp_prev
-        for i in range(len(y)):
-            lp = 0.62 * y[i] + 0.38 * lp
-            y[i] = lp
-        self.lp_prev = lp
+        # Dynamic wet/dry blend: keep natural Cardputer voice timbre during speech,
+        # full RNNoise suppression during pauses (avoids robotic vocoder artifacts)
+        eff_wet = denoise_strength * (0.72 if self.last_vad >= 0.35 else 1.0)
+        y = dry * (1.0 - eff_wet) + wet * eff_wet
 
         y *= gain
 
@@ -249,8 +220,8 @@ class DspProcessor:
         out_rms = float(np.sqrt(np.mean(y * y)) + 1e-9)
         out_db = 20.0 * math.log10(out_rms / 32768.0)
 
-        # Zero-latency 3x cubic resample 16kHz -> 48kHz native VB-Cable rate
-        out_i16 = self._upsample_3x_cubic(y)
+        # Native 16kHz output (lets Windows/VB-Cable sinc resampler avoid cubic aliasing)
+        out_i16 = np.clip(y, -32768.0, 32767.0).astype(np.int16)
         return out_i16, in_db, out_db, gate_open
 
 
@@ -273,10 +244,10 @@ def audio_worker(state: AudioState, port: int, dev_id: int, cli_log: bool = Fals
     fmt = WAVEFORMATEX()
     fmt.wFormatTag = 1
     fmt.nChannels = 1
-    fmt.nSamplesPerSec = 48000
+    fmt.nSamplesPerSec = 16000
     fmt.wBitsPerSample = 16
     fmt.nBlockAlign = 2
-    fmt.nAvgBytesPerSec = 96000
+    fmt.nAvgBytesPerSec = 32000
     fmt.cbSize = 0
 
     hwo = w.HANDLE()
@@ -288,7 +259,7 @@ def audio_worker(state: AudioState, port: int, dev_id: int, cli_log: bool = Fals
         winmm.timeEndPeriod(1)
         return
 
-    MAX_FRAME = 4096
+    MAX_FRAME = 2048
     POOL = 24
     hdrs = []
     bufs = []
@@ -321,7 +292,7 @@ def audio_worker(state: AudioState, port: int, dev_id: int, cli_log: bool = Fals
     ring_lock = threading.Lock()
     pcm_ring = bytearray()
     primed = False
-    CHUNK_BYTES = 960  # fixed 10ms @ 48kHz (480 samples) steady-state waveOut frames
+    CHUNK_BYTES = 320  # fixed 10ms @ 16kHz (160 samples) steady-state waveOut frames
 
     def count_inflight():
         cnt = 0
@@ -378,7 +349,7 @@ def audio_worker(state: AudioState, port: int, dev_id: int, cli_log: bool = Fals
 
             if wrote_any:
                 with ring_lock:
-                    cur_ms = (count_inflight() * 10.0) + (len(pcm_ring) / 96.0)
+                    cur_ms = (count_inflight() * 10.0) + (len(pcm_ring) / 32.0)
                 with state.lock:
                     state.latency_ms = cur_ms
             else:
