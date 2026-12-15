@@ -108,6 +108,9 @@ class AudioState:
         self.agc_max = float(agc_max)
         self.algo = algo if algo in ALGO_LABELS else "gtcrn"
         self.aec = bool(aec)
+        self.target_rate = 24000
+        self.actual_rate = 24000
+        self.pending_rate_cmd = False
         self.recalibrate = True
 
         self.running = True
@@ -714,6 +717,14 @@ def audio_worker(state: AudioState, port: int, dev_id: int, cli_log: bool = Fals
                 aec_on = state.aec
                 recal = state.recalibrate
                 state.recalibrate = False
+                send_rate = state.target_rate if state.pending_rate_cmd else 0
+                state.pending_rate_cmd = False
+
+            if send_rate in (16000, 24000):
+                try:
+                    sock.sendto(b"RATE24" if send_rate == 24000 else b"RATE16", (addr[0], port))
+                except OSError:
+                    pass
 
             pcm_in = np.frombuffer(raw[:n_samp * 2], dtype="<i2")
             ref_len = n_samp if in_sr == 24000 else int(n_samp * 1.5)
@@ -729,6 +740,7 @@ def audio_worker(state: AudioState, port: int, dev_id: int, cli_log: bool = Fals
             with state.lock:
                 state.connected = True
                 state.peer_ip = addr[0]
+                state.actual_rate = in_sr
                 state.in_db = in_db
                 state.out_db = out_db
                 state.gate_open = gate_open
@@ -771,7 +783,7 @@ def launch_gui(state: AudioState, port: int):
 
     root = tk.Tk()
     root.title("LMC-OS // 07 PC MIC")
-    root.geometry("472x568")
+    root.geometry("472x602")
     root.resizable(False, False)
     root.configure(bg=BG)
 
@@ -794,7 +806,7 @@ def launch_gui(state: AudioState, port: int):
     # Header (1px VFD bar)
     hdr = tk.Frame(root, bg=BG)
     hdr.pack(fill="x", padx=14, pady=(12, 6))
-    tk.Label(hdr, text="// 07 PC MIC · 24kHz HOST RX", fg=ACCENT, bg=BG, font=("Consolas", 12, "bold")).pack(side="left")
+    tk.Label(hdr, text="// 07 PC MIC · WIRELESS RX", fg=ACCENT, bg=BG, font=("Consolas", 12, "bold")).pack(side="left")
     lbl_status = tk.Label(hdr, text="[WAIT]", fg=WARN, bg=BG, font=("Consolas", 10, "bold"))
     lbl_status.pack(side="right")
 
@@ -967,6 +979,36 @@ def launch_gui(state: AudioState, port: int):
         lat_btns[mode] = b
     select_latency(state.latency_mode)
 
+    # Sample Rate Selector (16kHz <-> 24kHz live toggle synced with Cardputer)
+    rate_row = tk.Frame(card_ctrl, bg=CARD)
+    rate_row.pack(fill="x", padx=10, pady=(0, 10))
+    tk.Label(rate_row, text="SAMPLE RATE", fg=TEXT, bg=CARD, font=("Consolas", 9, "bold")).pack(side="left")
+
+    rate_btns = {}
+
+    def _paint_rate(sr):
+        for r, btn in rate_btns.items():
+            if r == sr:
+                btn.config(bg=ACCENT, fg=BG)
+            else:
+                btn.config(bg=ACCENT_DIM, fg=TEXT)
+
+    def select_rate(sr):
+        with state.lock:
+            state.target_rate = sr
+            state.pending_rate_cmd = True
+        _paint_rate(sr)
+
+    for sr, lbl in ((24000, "24kHz"), (16000, "16kHz")):
+        b = tk.Button(
+            rate_row, text=lbl, relief="flat", font=("Consolas", 9, "bold"),
+            padx=10, pady=2, bd=0, highlightthickness=1, highlightbackground=BORDER,
+            command=lambda s=sr: select_rate(s),
+        )
+        b.pack(side="right", padx=3)
+        rate_btns[sr] = b
+    _paint_rate(state.target_rate)
+
     # Action Buttons
     act_row = tk.Frame(root, bg=BG)
     act_row.pack(fill="x", padx=14, pady=(8, 10))
@@ -1034,7 +1076,8 @@ def launch_gui(state: AudioState, port: int):
         elif muted:
             lbl_status.config(text="[MUTED]", fg=ERR)
         elif conn:
-            lbl_status.config(text=f"[LINK {ip}]", fg=ACCENT)
+            _paint_rate(state.actual_rate)
+            lbl_status.config(text=f"[LINK {ip} {state.actual_rate // 1000}k]", fg=ACCENT)
         else:
             lbl_status.config(text=f"[WAIT UDP:{port}]", fg=WARN)
 

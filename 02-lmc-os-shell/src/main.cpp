@@ -160,9 +160,10 @@ static constexpr uint16_t MIC_UDP_PORT = 19890;
 static uint32_t g_micTxPkts = 0;
 static uint32_t g_micPktRate = 0;
 static unsigned long g_micPktWinMs = 0;
-static constexpr int MIC_SAMPLE_RATE = 24000;
-static constexpr int MIC_FRAME_SAMPLES = 384;
-static int16_t g_micPingPong[2][MIC_FRAME_SAMPLES];
+static volatile int g_micSampleRate = 24000;
+static volatile int g_micPendingRate = 0;
+static constexpr int MIC_MAX_SAMPLES = 384;
+static int16_t g_micPingPong[2][MIC_MAX_SAMPLES];
 static TaskHandle_t g_micTaskHandle = nullptr;
 static volatile bool g_micUiDirty = false;
 static float g_micBars[24] = {0};
@@ -489,20 +490,26 @@ static void drawAppIcon(LovyanGFX& d, int idx, int cx, int cy, uint16_t fg, uint
 static void micStreamTask(void* arg) {
   (void)arg;
   int bufIdx = 0;
-  M5Cardputer.Mic.record(g_micPingPong[0], MIC_FRAME_SAMPLES, MIC_SAMPLE_RATE);
-  M5Cardputer.Mic.record(g_micPingPong[1], MIC_FRAME_SAMPLES, MIC_SAMPLE_RATE);
-  uint8_t pkt[4 + MIC_FRAME_SAMPLES * 2];
-  pkt[0] = 'M'; pkt[1] = 'I'; pkt[2] = 'C'; pkt[3] = '2';
+  int sr = g_micSampleRate;
+  int fs = (sr == 24000) ? 384 : 256;
+  M5Cardputer.Mic.record(g_micPingPong[0], fs, sr);
+  M5Cardputer.Mic.record(g_micPingPong[1], fs, sr);
+  uint8_t pkt[4 + MIC_MAX_SAMPLES * 2];
+  pkt[0] = 'M'; pkt[1] = 'I'; pkt[2] = 'C'; pkt[3] = (sr == 24000) ? '2' : '1';
   IPAddress hostIp;
   unsigned long lastAckMs = 0;
   while (g_micActive) {
     int rp = g_micUdp.parsePacket();
     if (rp >= 4) {
-      uint8_t ack[8];
+      uint8_t ack[16];
       int n = g_micUdp.read(ack, sizeof(ack));
       if (n >= 4 && ack[0] == 'M' && (ack[1] == 'A' || ack[1] == 'H')) {
         hostIp = g_micUdp.remoteIP();
         lastAckMs = millis();
+      } else if (n >= 6 && memcmp(ack, "RATE16", 6) == 0) {
+        g_micPendingRate = 16000;
+      } else if (n >= 6 && memcmp(ack, "RATE24", 6) == 0) {
+        g_micPendingRate = 24000;
       }
     }
     uint8_t rec = M5Cardputer.Mic.isRecording();
@@ -516,18 +523,19 @@ static void micStreamTask(void* arg) {
         } else if (!(g_state.fwip.length() >= 7 && dest.fromString(g_state.fwip))) {
           dest = IPAddress(255, 255, 255, 255);
         }
-        memcpy(pkt + 4, src, MIC_FRAME_SAMPLES * 2);
+        memcpy(pkt + 4, src, fs * 2);
         if (g_micUdp.beginPacket(dest, MIC_UDP_PORT)) {
-          g_micUdp.write(pkt, sizeof(pkt));
+          g_micUdp.write(pkt, 4 + fs * 2);
           g_micUdp.endPacket();
           g_micTxPkts++;
         }
       }
       double sumSq = 0.0;
+      int step = fs / 24;
       for (int b = 0; b < 24; b++) {
-        int s0 = b * 16;
+        int s0 = b * step;
         double peak = 0.0;
-        for (int k = 0; k < 16; k++) {
+        for (int k = 0; k < step; k++) {
           double av = g_micMuted ? 0.0 : fabs((double)src[s0 + k]);
           if (av > peak) peak = av;
           sumSq += av * av;
@@ -535,7 +543,7 @@ static void micStreamTask(void* arg) {
         float norm = (float)min(1.0, (peak * g_micGain) / 3200.0);
         g_micBars[b] = g_micBars[b] * 0.40f + norm * 0.60f;
       }
-      g_micRms = (float)sqrt(sumSq / 384.0);
+      g_micRms = (float)sqrt(sumSq / (double)(step * 24));
       unsigned long nowMs = millis();
       if (nowMs - g_micPktWinMs >= 1000) {
         g_micPktRate = g_micTxPkts;
@@ -543,7 +551,7 @@ static void micStreamTask(void* arg) {
         g_micPktWinMs = nowMs;
       }
       g_micUiDirty = true;
-      M5Cardputer.Mic.record(g_micPingPong[bufIdx], MIC_FRAME_SAMPLES, MIC_SAMPLE_RATE);
+      M5Cardputer.Mic.record(g_micPingPong[bufIdx], fs, sr);
       bufIdx ^= 1;
     } else {
       vTaskDelay(pdMS_TO_TICKS(2));
@@ -557,7 +565,7 @@ static void setDemoMic(bool on) {
   if (on && !g_micActive) {
     if (M5Cardputer.Speaker.isEnabled()) M5Cardputer.Speaker.end();
     auto mcfg = M5Cardputer.Mic.config();
-    mcfg.sample_rate = MIC_SAMPLE_RATE;
+    mcfg.sample_rate = g_micSampleRate;
     M5Cardputer.Mic.config(mcfg);
     if (M5Cardputer.Mic.begin()) {
       g_micUdp.begin(MIC_UDP_PORT);
@@ -1345,7 +1353,7 @@ static void renderExternal() {
     d.printf("GAIN: %.1fx", g_micGain);
     drawSegmentedBar(d, 90 + ox, 109, 108, 9, (g_micGain - 0.5f) / 2.5f);
     d.setCursor(208 + ox, 110);
-    d.print("24kHz 16b MONO");
+    d.printf("%dkHz 16b MONO", g_micSampleRate / 1000);
 
     d.drawFastVLine(8 + ox, 128, 74, cMain());
     drawSegmentedBar(d, 16 + ox, 128, 288, 9, min(1.0f, g_micRms / 3500.0f));
@@ -1399,7 +1407,7 @@ static void renderExternal() {
       d.printf("GAIN: %.1fx", g_micGain);
       drawSegmentedBar(d, 90 + ox, 109, 108, 9, (g_micGain - 0.5f) / 2.5f);
       d.setCursor(208 + ox, 110);
-      d.printf("24kHz 16b MONO");
+      d.printf("%dkHz 16b MONO", g_micSampleRate / 1000);
 
       d.drawFastVLine(8 + ox, 128, 74, cMain());
       drawSegmentedBar(d, 16 + ox, 128, 288, 9, min(1.0f, g_micRms / 3500.0f));
@@ -1739,6 +1747,7 @@ void loop() {
         else if (c == ' ') { setDemoMic(!g_micActive); g_extDirty = true; }
         else if (c == 'm' || c == 'M') { g_micMuted = !g_micMuted; g_extDirty = true; }
         else if (c == 'b' || c == 'B') { g_micBg = !g_micBg; g_extDirty = true; }
+        else if (c == 'r' || c == 'R') { g_micPendingRate = (g_micSampleRate == 24000) ? 16000 : 24000; }
         else if (c == ',') { g_micGain = max(0.5f, g_micGain - 0.5f); g_extDirty = true; }
         else if (c == '/') { g_micGain = min(3.0f, g_micGain + 0.5f); g_extDirty = true; }
       }
@@ -1811,6 +1820,15 @@ void loop() {
   }
 
   // Core-0 FreeRTOS task handles continuous double-buffered DMA MIC + UDP:19890 streaming
+  if (g_micPendingRate != 0) {
+    int nr = g_micPendingRate;
+    g_micPendingRate = 0;
+    if (nr != g_micSampleRate) {
+      g_micSampleRate = nr;
+      if (g_micActive) { setDemoMic(false); setDemoMic(true); }
+      g_extDirty = true;
+    }
+  }
   if (g_micUiDirty) {
     g_micUiDirty = false;
     g_extDirty = true;
