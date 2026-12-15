@@ -160,7 +160,8 @@ static constexpr uint16_t MIC_UDP_PORT = 19890;
 static uint32_t g_micTxPkts = 0;
 static uint32_t g_micPktRate = 0;
 static unsigned long g_micPktWinMs = 0;
-static constexpr int MIC_FRAME_SAMPLES = 256;
+static constexpr int MIC_SAMPLE_RATE = 24000;
+static constexpr int MIC_FRAME_SAMPLES = 384;
 static int16_t g_micPingPong[2][MIC_FRAME_SAMPLES];
 static TaskHandle_t g_micTaskHandle = nullptr;
 static volatile bool g_micUiDirty = false;
@@ -488,10 +489,10 @@ static void drawAppIcon(LovyanGFX& d, int idx, int cx, int cy, uint16_t fg, uint
 static void micStreamTask(void* arg) {
   (void)arg;
   int bufIdx = 0;
-  M5Cardputer.Mic.record(g_micPingPong[0], MIC_FRAME_SAMPLES, 16000);
-  M5Cardputer.Mic.record(g_micPingPong[1], MIC_FRAME_SAMPLES, 16000);
+  M5Cardputer.Mic.record(g_micPingPong[0], MIC_FRAME_SAMPLES, MIC_SAMPLE_RATE);
+  M5Cardputer.Mic.record(g_micPingPong[1], MIC_FRAME_SAMPLES, MIC_SAMPLE_RATE);
   uint8_t pkt[4 + MIC_FRAME_SAMPLES * 2];
-  pkt[0] = 'M'; pkt[1] = 'I'; pkt[2] = 'C'; pkt[3] = '1';
+  pkt[0] = 'M'; pkt[1] = 'I'; pkt[2] = 'C'; pkt[3] = '2';
   IPAddress hostIp;
   unsigned long lastAckMs = 0;
   while (g_micActive) {
@@ -524,9 +525,9 @@ static void micStreamTask(void* arg) {
       }
       double sumSq = 0.0;
       for (int b = 0; b < 24; b++) {
-        int s0 = b * 10;
+        int s0 = b * 16;
         double peak = 0.0;
-        for (int k = 0; k < 10; k++) {
+        for (int k = 0; k < 16; k++) {
           double av = g_micMuted ? 0.0 : fabs((double)src[s0 + k]);
           if (av > peak) peak = av;
           sumSq += av * av;
@@ -534,7 +535,7 @@ static void micStreamTask(void* arg) {
         float norm = (float)min(1.0, (peak * g_micGain) / 3200.0);
         g_micBars[b] = g_micBars[b] * 0.40f + norm * 0.60f;
       }
-      g_micRms = (float)sqrt(sumSq / 240.0);
+      g_micRms = (float)sqrt(sumSq / 384.0);
       unsigned long nowMs = millis();
       if (nowMs - g_micPktWinMs >= 1000) {
         g_micPktRate = g_micTxPkts;
@@ -542,7 +543,7 @@ static void micStreamTask(void* arg) {
         g_micPktWinMs = nowMs;
       }
       g_micUiDirty = true;
-      M5Cardputer.Mic.record(g_micPingPong[bufIdx], MIC_FRAME_SAMPLES, 16000);
+      M5Cardputer.Mic.record(g_micPingPong[bufIdx], MIC_FRAME_SAMPLES, MIC_SAMPLE_RATE);
       bufIdx ^= 1;
     } else {
       vTaskDelay(pdMS_TO_TICKS(2));
@@ -556,7 +557,7 @@ static void setDemoMic(bool on) {
   if (on && !g_micActive) {
     if (M5Cardputer.Speaker.isEnabled()) M5Cardputer.Speaker.end();
     auto mcfg = M5Cardputer.Mic.config();
-    mcfg.sample_rate = 16000;
+    mcfg.sample_rate = MIC_SAMPLE_RATE;
     M5Cardputer.Mic.config(mcfg);
     if (M5Cardputer.Mic.begin()) {
       g_micUdp.begin(MIC_UDP_PORT);

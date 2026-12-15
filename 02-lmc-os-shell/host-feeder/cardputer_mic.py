@@ -151,7 +151,7 @@ class WasapiLoopbackRef:
             rate = int(lb["defaultSampleRate"])
             ch = max(1, int(lb["maxInputChannels"]))
             self.dev_name = lb["name"]
-            rs = soxr.ResampleStream(rate, 16000, 1, dtype="float32", quality="LQ")
+            rs = soxr.ResampleStream(rate, 24000, 1, dtype="float32", quality="LQ")
 
             def _cb(in_data, _fc, _ti, _status):
                 arr = np.frombuffer(in_data, dtype=np.int16).reshape(-1, ch).mean(axis=1).astype(np.float32)
@@ -207,10 +207,10 @@ class WasapiLoopbackRef:
 
 
 class AecProcessor:
-    """256ms Partitioned-Block Frequency-Domain NLMS Echo Canceller + Residual Suppression."""
+    """256ms Partitioned-Block Frequency-Domain NLMS Echo Canceller @ 24kHz."""
 
-    WIN_LEN = 512
-    HOP = 256
+    WIN_LEN = 768
+    HOP = 384
     BLOCKS = 16  # 16 * 16ms = 256ms tail covers speaker->air->Cardputer->WiFi delay
 
     def __init__(self):
@@ -274,10 +274,12 @@ class AecProcessor:
 
 
 class DspProcessor:
-    """Multi-engine PC DSP chain: GTCRN (16kHz ONNX) / RNNoise / Wiener 50%-OLA / Raw."""
+    """Multi-engine PC DSP chain @ 24kHz: GTCRN / RNNoise / Wiener 24kHz / Raw 24kHz."""
 
-    WIN_LEN = 512
-    HOP = 256
+    WIN_16 = 512
+    HOP_16 = 256
+    WIN_24 = 768
+    HOP_24 = 384
 
     def __init__(self):
         self.rn = RNNoise(sample_rate=16000)
@@ -291,11 +293,20 @@ class DspProcessor:
         self.active_algo = "gtcrn"
         self.aec = AecProcessor()
 
-        # 50%-OLA sqrt-Hann window shared by GTCRN & Wiener
-        n = np.arange(self.WIN_LEN, dtype=np.float32)
-        self.win = np.sqrt(0.5 * (1.0 - np.cos(2.0 * np.pi * n / self.WIN_LEN)))
-        self.in_buf = np.zeros(self.WIN_LEN, dtype=np.float32)
-        self.ola_buf = np.zeros(self.WIN_LEN, dtype=np.float32)
+        self.rs_16_in = soxr.ResampleStream(16000, 24000, 1, dtype="float32", quality="LQ")
+        self.rs_24_to_16 = soxr.ResampleStream(24000, 16000, 1, dtype="float32", quality="LQ")
+        self.rs_16_to_24 = soxr.ResampleStream(16000, 24000, 1, dtype="float32", quality="LQ")
+
+        # 50%-OLA sqrt-Hann windows for 16kHz GTCRN & 24kHz Wiener
+        n16 = np.arange(self.WIN_16, dtype=np.float32)
+        self.win16 = np.sqrt(0.5 * (1.0 - np.cos(2.0 * np.pi * n16 / self.WIN_16)))
+        self.in_buf16 = np.zeros(self.WIN_16, dtype=np.float32)
+        self.ola_buf16 = np.zeros(self.WIN_16, dtype=np.float32)
+
+        n24 = np.arange(self.WIN_24, dtype=np.float32)
+        self.win24 = np.sqrt(0.5 * (1.0 - np.cos(2.0 * np.pi * n24 / self.WIN_24)))
+        self.in_buf24 = np.zeros(self.WIN_24, dtype=np.float32)
+        self.ola_buf24 = np.zeros(self.WIN_24, dtype=np.float32)
 
         # GTCRN ONNX session
         gtcrn_path = resolve_resource(os.path.join("models", "gtcrn_simple.onnx"))
@@ -309,29 +320,33 @@ class DspProcessor:
         self.g_tra = np.zeros((2, 3, 1, 1, 16), dtype=np.float32)
         self.g_inter = np.zeros((2, 1, 33, 16), dtype=np.float32)
 
-        # Wiener spectral state
-        n_bins = self.WIN_LEN // 2 + 1
-        self.w_noise = np.full(n_bins, 1e4, dtype=np.float64)
-        self.w_gain = np.ones(n_bins, dtype=np.float64)
+        # Wiener 24kHz spectral state
+        n_bins24 = self.WIN_24 // 2 + 1
+        self.w_noise = np.full(n_bins24, 1e4, dtype=np.float64)
+        self.w_gain = np.ones(n_bins24, dtype=np.float64)
         self.w_calib = 12
 
     def reset_noise(self):
         self.rn = RNNoise(sample_rate=16000)
         self.dry_tail = np.zeros(0, dtype=np.float64)
-        self.in_buf.fill(0.0)
-        self.ola_buf.fill(0.0)
+        self.in_buf16.fill(0.0)
+        self.ola_buf16.fill(0.0)
+        self.in_buf24.fill(0.0)
+        self.ola_buf24.fill(0.0)
         self.g_conv.fill(0.0)
         self.g_tra.fill(0.0)
         self.g_inter.fill(0.0)
         self.w_calib = 12
         self.w_gain.fill(0.2)
         self.aec.reset()
+        self.rs_24_to_16 = soxr.ResampleStream(24000, 16000, 1, dtype="float32", quality="LQ")
+        self.rs_16_to_24 = soxr.ResampleStream(16000, 24000, 1, dtype="float32", quality="LQ")
 
     def _hpf_80hz(self, x_f64):
         out = np.empty_like(x_f64)
         px = self.hp_prev_x
         py = self.hp_prev_y
-        a = 0.969
+        a = 0.979  # 80Hz @ 24kHz
         for i in range(len(x_f64)):
             xi = x_f64[i]
             yi = a * (py + xi - px)
@@ -343,36 +358,36 @@ class DspProcessor:
         return out
 
     def _run_gtcrn_hop(self, hop_f32):
-        self.in_buf[:self.HOP] = self.in_buf[self.HOP:]
-        self.in_buf[self.HOP:] = hop_f32 / 32768.0
+        self.in_buf16[:self.HOP_16] = self.in_buf16[self.HOP_16:]
+        self.in_buf16[self.HOP_16:] = hop_f32 / 32768.0
         if self.gtcrn_sess is None:
             return hop_f32.astype(np.float64)
-        spec = np.fft.rfft(self.in_buf * self.win)
+        spec = np.fft.rfft(self.in_buf16 * self.win16)
         mix = np.stack([spec.real, spec.imag], axis=-1)[None, :, None, :].astype(np.float32)
         enh, self.g_conv, self.g_tra, self.g_inter = self.gtcrn_sess.run(
             None,
             {"mix": mix, "conv_cache": self.g_conv, "tra_cache": self.g_tra, "inter_cache": self.g_inter},
         )
         ec = enh[0, :, 0, 0] + 1j * enh[0, :, 0, 1]
-        recon = np.fft.irfft(ec, n=self.WIN_LEN).astype(np.float32) * self.win
-        self.ola_buf += recon
-        out_hop = self.ola_buf[:self.HOP].copy()
-        self.ola_buf[:self.HOP] = self.ola_buf[self.HOP:]
-        self.ola_buf[self.HOP:] = 0.0
+        recon = np.fft.irfft(ec, n=self.WIN_16).astype(np.float32) * self.win16
+        self.ola_buf16 += recon
+        out_hop = self.ola_buf16[:self.HOP_16].copy()
+        self.ola_buf16[:self.HOP_16] = self.ola_buf16[self.HOP_16:]
+        self.ola_buf16[self.HOP_16:] = 0.0
         return out_hop.astype(np.float64) * 32768.0
 
     def _run_wiener_hop(self, hop_f64, strength):
-        self.in_buf[:self.HOP] = self.in_buf[self.HOP:]
-        self.in_buf[self.HOP:] = hop_f64.astype(np.float32)
-        spec = np.fft.rfft(self.in_buf.astype(np.float64) * self.win)
+        self.in_buf24[:self.HOP_24] = self.in_buf24[self.HOP_24:]
+        self.in_buf24[self.HOP_24:] = hop_f64.astype(np.float32)
+        spec = np.fft.rfft(self.in_buf24.astype(np.float64) * self.win24)
         if strength > 0.01:
             mag2 = (spec.real * spec.real) + (spec.imag * spec.imag)
             if self.w_calib > 0:
                 self.w_noise = mag2.copy() if self.w_calib == 12 else (0.75 * self.w_noise + 0.25 * mag2)
                 self.w_calib -= 1
             else:
-                te = float(np.sum(mag2[3:]))
-                ne = float(np.sum(self.w_noise[3:])) + 1e-9
+                te = float(np.sum(mag2[4:]))
+                ne = float(np.sum(self.w_noise[4:])) + 1e-9
                 if te / ne < 2.2:
                     self.w_noise = 0.92 * self.w_noise + 0.08 * mag2
                 else:
@@ -384,73 +399,86 @@ class DspProcessor:
             gp = np.pad(self.w_gain, (1, 1), mode="edge")
             gf = 0.25 * gp[:-2] + 0.50 * gp[1:-1] + 0.25 * gp[2:]
             spec *= gf
-        recon = np.fft.irfft(spec, n=self.WIN_LEN) * self.win
-        self.ola_buf += recon.astype(np.float32)
-        out_hop = self.ola_buf[:self.HOP].copy()
-        self.ola_buf[:self.HOP] = self.ola_buf[self.HOP:]
-        self.ola_buf[self.HOP:] = 0.0
+        recon = np.fft.irfft(spec, n=self.WIN_24) * self.win24
+        self.ola_buf24 += recon.astype(np.float32)
+        out_hop = self.ola_buf24[:self.HOP_24].copy()
+        self.ola_buf24[:self.HOP_24] = self.ola_buf24[self.HOP_24:]
+        self.ola_buf24[self.HOP_24:] = 0.0
         return out_hop.astype(np.float64)
 
-    def process_frame(self, pcm_i16, gain, denoise_strength, gate_db, muted, recalibrate, agc_max=3.0, algo="gtcrn", ref_f64=None, aec_enabled=True):
+    def process_frame(self, pcm_i16, in_sr, gain, denoise_strength, gate_db, muted, recalibrate, agc_max=3.0, algo="gtcrn", ref_f64=None, aec_enabled=True):
         if recalibrate or algo != self.active_algo:
             self.reset_noise()
             self.active_algo = algo
 
-        x = pcm_i16.astype(np.float64)
+        if in_sr == 16000:
+            x = self.rs_16_in.resample_chunk(pcm_i16.astype(np.float32), last=False).astype(np.float64)
+            if len(x) == 0:
+                return np.zeros(0, dtype=np.int16), -90.0, -90.0, False
+        else:
+            x = pcm_i16.astype(np.float64)
+
         in_rms = float(np.sqrt(np.mean(x * x)) + 1e-9)
         in_db = 20.0 * math.log10(in_rms / 32768.0)
 
         x_hp = self._hpf_80hz(x)
 
-        if aec_enabled and ref_f64 is not None and len(ref_f64) == len(x_hp):
+        if aec_enabled and ref_f64 is not None and len(ref_f64) >= len(x_hp):
             aec_parts = []
-            for off in range(0, len(x_hp), self.HOP):
-                mh = x_hp[off:off + self.HOP]
-                rh = ref_f64[off:off + self.HOP]
-                if len(mh) < self.HOP:
-                    mh = np.pad(mh, (0, self.HOP - len(mh)))
-                    rh = np.pad(rh, (0, self.HOP - len(rh)))
+            for off in range(0, len(x_hp), self.HOP_24):
+                mh = x_hp[off:off + self.HOP_24]
+                rh = ref_f64[off:off + self.HOP_24]
+                if len(mh) < self.HOP_24:
+                    mh = np.pad(mh, (0, self.HOP_24 - len(mh)))
+                    rh = np.pad(rh, (0, self.HOP_24 - len(rh)))
                 aec_parts.append(self.aec.process_hop(mh, rh)[:len(x_hp) - off])
             x_hp = np.concatenate(aec_parts)[:len(x_hp)]
 
-        if algo == "rnnoise":
-            x_hp_i16 = np.clip(x_hp, -32768.0, 32767.0).astype(np.int16)
-            self.dry_tail = np.concatenate((self.dry_tail, x_hp))
-            wet_chunks = []
-            vad_max = 0.0
-            for prob, out_sub in self.rn.denoise_chunk(x_hp_i16, partial=False):
-                p = float(prob.flat[0])
-                if p > vad_max:
-                    vad_max = p
-                wet_chunks.append(out_sub.reshape(-1).astype(np.float64))
-            if not wet_chunks:
+        if algo in ("rnnoise", "gtcrn"):
+            x16 = self.rs_24_to_16.resample_chunk(x_hp.astype(np.float32), last=False)
+            if len(x16) == 0:
                 return np.zeros(0, dtype=np.int16), in_db, -90.0, False
-            wet = np.concatenate(wet_chunks)
-            n_out = len(wet)
-            dry = self.dry_tail[:n_out]
-            self.dry_tail = self.dry_tail[n_out:]
-            self.last_vad = 0.4 * self.last_vad + 0.6 * vad_max
-            y = dry * (1.0 - denoise_strength) + wet * denoise_strength
-        elif algo == "gtcrn":
-            wet_parts = []
-            for off in range(0, len(x_hp), self.HOP):
-                hop = x_hp[off:off + self.HOP]
-                if len(hop) < self.HOP:
-                    hop = np.pad(hop, (0, self.HOP - len(hop)))
-                wet_parts.append(self._run_gtcrn_hop(hop.astype(np.float32))[:len(x_hp) - off])
-            wet = np.concatenate(wet_parts)[:len(x_hp)]
-            self.last_vad = 0.6
-            y = x_hp * (1.0 - denoise_strength) + wet * denoise_strength
+            if algo == "rnnoise":
+                x16_i16 = np.clip(x16, -32768.0, 32767.0).astype(np.int16)
+                self.dry_tail = np.concatenate((self.dry_tail, x16.astype(np.float64)))
+                wet_chunks = []
+                vad_max = 0.0
+                for prob, out_sub in self.rn.denoise_chunk(x16_i16, partial=False):
+                    p = float(prob.flat[0])
+                    if p > vad_max:
+                        vad_max = p
+                    wet_chunks.append(out_sub.reshape(-1).astype(np.float64))
+                if not wet_chunks:
+                    return np.zeros(0, dtype=np.int16), in_db, -90.0, False
+                wet = np.concatenate(wet_chunks)
+                n_out = len(wet)
+                dry = self.dry_tail[:n_out]
+                self.dry_tail = self.dry_tail[n_out:]
+                self.last_vad = 0.4 * self.last_vad + 0.6 * vad_max
+                y16 = dry * (1.0 - denoise_strength) + wet * denoise_strength
+            else:
+                wet_parts = []
+                for off in range(0, len(x16), self.HOP_16):
+                    hop = x16[off:off + self.HOP_16]
+                    if len(hop) < self.HOP_16:
+                        hop = np.pad(hop, (0, self.HOP_16 - len(hop)))
+                    wet_parts.append(self._run_gtcrn_hop(hop)[:len(x16) - off])
+                wet = np.concatenate(wet_parts)[:len(x16)]
+                self.last_vad = 0.6
+                y16 = x16.astype(np.float64) * (1.0 - denoise_strength) + wet * denoise_strength
+            y = self.rs_16_to_24.resample_chunk(y16.astype(np.float32), last=False).astype(np.float64)
+            if len(y) == 0:
+                return np.zeros(0, dtype=np.int16), in_db, -90.0, False
         elif algo == "wiener":
             wet_parts = []
-            for off in range(0, len(x_hp), self.HOP):
-                hop = x_hp[off:off + self.HOP]
-                if len(hop) < self.HOP:
-                    hop = np.pad(hop, (0, self.HOP - len(hop)))
+            for off in range(0, len(x_hp), self.HOP_24):
+                hop = x_hp[off:off + self.HOP_24]
+                if len(hop) < self.HOP_24:
+                    hop = np.pad(hop, (0, self.HOP_24 - len(hop)))
                 wet_parts.append(self._run_wiener_hop(hop, denoise_strength)[:len(x_hp) - off])
             y = np.concatenate(wet_parts)[:len(x_hp)]
             self.last_vad = 0.6
-        else:  # "raw"
+        else:  # "raw" 24kHz full-bandwidth
             y = x_hp.copy()
             self.last_vad = 0.6
 
@@ -525,10 +553,10 @@ def audio_worker(state: AudioState, port: int, dev_id: int, cli_log: bool = Fals
     fmt = WAVEFORMATEX()
     fmt.wFormatTag = 1
     fmt.nChannels = 1
-    fmt.nSamplesPerSec = 16000
+    fmt.nSamplesPerSec = 24000
     fmt.wBitsPerSample = 16
     fmt.nBlockAlign = 2
-    fmt.nAvgBytesPerSec = 32000
+    fmt.nAvgBytesPerSec = 48000
     fmt.cbSize = 0
 
     hwo = w.HANDLE()
@@ -575,7 +603,7 @@ def audio_worker(state: AudioState, port: int, dev_id: int, cli_log: bool = Fals
     ring_lock = threading.Lock()
     pcm_ring = bytearray()
     primed = False
-    CHUNK_BYTES = 320  # fixed 10ms @ 16kHz (160 samples) steady-state waveOut frames
+    CHUNK_BYTES = 480  # fixed 10ms @ 24kHz (240 samples) steady-state waveOut frames
 
     def count_inflight():
         cnt = 0
@@ -632,7 +660,7 @@ def audio_worker(state: AudioState, port: int, dev_id: int, cli_log: bool = Fals
 
             if wrote_any:
                 with ring_lock:
-                    cur_ms = (count_inflight() * 10.0) + (len(pcm_ring) / 32.0)
+                    cur_ms = (count_inflight() * 10.0) + (len(pcm_ring) / 48.0)
                 with state.lock:
                     state.latency_ms = cur_ms
             else:
@@ -658,8 +686,9 @@ def audio_worker(state: AudioState, port: int, dev_id: int, cli_log: bool = Fals
                         state.latency_ms = 0.0
                 continue
 
-            if len(data) < 516 or data[:4] != b"MIC1":
+            if len(data) < 516 or data[:4] not in (b"MIC1", b"MIC2"):
                 continue
+            in_sr = 24000 if data[:4] == b"MIC2" else 16000
             raw = data[4:]
             n_samp = len(raw) // 2
             if n_samp <= 0 or n_samp > 512:
@@ -687,9 +716,10 @@ def audio_worker(state: AudioState, port: int, dev_id: int, cli_log: bool = Fals
                 state.recalibrate = False
 
             pcm_in = np.frombuffer(raw[:n_samp * 2], dtype="<i2")
-            ref_in = loopback.pop_samples(len(pcm_in)) if aec_on else None
+            ref_len = n_samp if in_sr == 24000 else int(n_samp * 1.5)
+            ref_in = loopback.pop_samples(ref_len) if aec_on else None
             pcm_out, in_db, out_db, gate_open = dsp.process_frame(
-                pcm_in, gain, denoise, gate_db, muted, recal, agc_max, algo, ref_in, aec_on
+                pcm_in, in_sr, gain, denoise, gate_db, muted, recal, agc_max, algo, ref_in, aec_on
             )
             if len(pcm_out) == 0:
                 continue
@@ -764,7 +794,7 @@ def launch_gui(state: AudioState, port: int):
     # Header (1px VFD bar)
     hdr = tk.Frame(root, bg=BG)
     hdr.pack(fill="x", padx=14, pady=(12, 6))
-    tk.Label(hdr, text="// 07 PC MIC · HOST RX", fg=ACCENT, bg=BG, font=("Consolas", 12, "bold")).pack(side="left")
+    tk.Label(hdr, text="// 07 PC MIC · 24kHz HOST RX", fg=ACCENT, bg=BG, font=("Consolas", 12, "bold")).pack(side="left")
     lbl_status = tk.Label(hdr, text="[WAIT]", fg=WARN, bg=BG, font=("Consolas", 10, "bold"))
     lbl_status.pack(side="right")
 
