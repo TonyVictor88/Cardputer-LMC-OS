@@ -175,18 +175,18 @@ class DspProcessor:
         # native 16kHz waveOut keeps natural voice timbre without electronic artifacts
         y = dry * (1.0 - denoise_strength) + wet * denoise_strength
 
-        y *= gain
-
-        # Smooth AGC (user-controllable max boost 1.0x..8.0x toward 12500 RMS)
+        # Smooth AGC BEFORE manual gain (normalizes pre-gain speech toward 2500 RMS,
+        # so manual MIC GAIN slider always scales output volume directly without AGC fighting it)
         if agc_max > 1.05 and self.last_vad >= 0.28:
             cur_rms = float(np.sqrt(np.mean(y * y)) + 1e-9)
-            if cur_rms > 150.0:
-                desired = min(agc_max, max(0.7, 12500.0 / cur_rms))
+            if cur_rms > 35.0:
+                desired = min(agc_max, max(0.7, 2500.0 / cur_rms))
                 rate = 0.16 if desired < self.agc_gain else 0.07
                 self.agc_gain = (1.0 - rate) * self.agc_gain + rate * desired
         elif agc_max <= 1.05:
             self.agc_gain = 1.0
         y *= self.agc_gain
+        y *= gain
 
         clean_rms = float(np.sqrt(np.mean(y * y)) + 1e-9)
         clean_db = 20.0 * math.log10(clean_rms / 32768.0)
