@@ -16,6 +16,7 @@ import threading
 import time
 
 import numpy as np
+import soxr
 from pyrnnoise import RNNoise
 
 winmm = ctypes.windll.winmm
@@ -26,7 +27,7 @@ LATENCY_PRESETS = {
     "ultra": (2, 4, "极低 20ms"),
     "low": (3, 6, "低延迟 30ms"),
     "balanced": (5, 9, "均衡 50ms"),
-    "stable": (8, 14, "抗抖动 80ms"),
+    "smooth": (10, 15, "平滑 100ms"),
 }
 
 
@@ -81,14 +82,14 @@ def find_vbcable_device():
 class AudioState:
     """Thread-safe shared parameters and live telemetry between DSP thread and UI."""
 
-    def __init__(self, gain=12.0, denoise=1.0, gate_db=-42.0, latency_mode="low", muted=False, agc=True):
+    def __init__(self, gain=12.0, denoise=1.0, gate_db=-42.0, latency_mode="balanced", muted=False, agc_max=4.0):
         self.lock = threading.Lock()
         self.gain = float(gain)
         self.denoise = float(denoise)
         self.gate_db = float(gate_db)
-        self.latency_mode = latency_mode if latency_mode in LATENCY_PRESETS else "low"
+        self.latency_mode = latency_mode if latency_mode in LATENCY_PRESETS else "balanced"
         self.muted = bool(muted)
-        self.agc = bool(agc)
+        self.agc_max = float(agc_max)
         self.recalibrate = True
 
         self.running = True
@@ -112,15 +113,18 @@ class DspProcessor:
         # 1st-order 80Hz high-pass state (alpha = 0.969 @ 16kHz)
         self.hp_prev_x = 0.0
         self.hp_prev_y = 0.0
+        self.lp_prev = 0.0
         self.dry_tail = np.zeros(0, dtype=np.float64)
         self.gate_env = 0.0
         self.hangover = 0
         self.last_vad = 0.0
         self.agc_gain = 1.0
+        self.resampler = soxr.ResampleStream(16000, 48000, 1, dtype="float32", quality="HQ")
 
     def reset_noise(self):
         self.rn = RNNoise(sample_rate=16000)
         self.dry_tail = np.zeros(0, dtype=np.float64)
+        self.resampler = soxr.ResampleStream(16000, 48000, 1, dtype="float32", quality="HQ")
 
     def _hpf_80hz(self, x_f64):
         out = np.empty_like(x_f64)
@@ -137,7 +141,7 @@ class DspProcessor:
         self.hp_prev_y = py
         return out
 
-    def process_frame(self, pcm_i16, gain, denoise_strength, gate_db, muted, recalibrate, agc_enabled=True):
+    def process_frame(self, pcm_i16, gain, denoise_strength, gate_db, muted, recalibrate, agc_max=4.0):
         if recalibrate:
             self.reset_noise()
 
@@ -169,20 +173,29 @@ class DspProcessor:
         self.last_vad = 0.4 * self.last_vad + 0.6 * vad_max
 
         if muted:
-            return np.zeros(n_out, dtype=np.int16), in_db, -90.0, False
+            zeros_48k = self.resampler.resample_chunk(np.zeros(n_out, dtype=np.float32), last=False)
+            return np.zeros(len(zeros_48k), dtype=np.int16), in_db, -90.0, False
 
         # Wet/dry mix based on denoise_strength (0.0..1.0)
         y = dry * (1.0 - denoise_strength) + wet * denoise_strength
+
+        # Gentle de-harshing warmth filter (~6.8kHz) to smooth PDM mic metallic edge
+        lp = self.lp_prev
+        for i in range(len(y)):
+            lp = 0.72 * y[i] + 0.28 * lp
+            y[i] = lp
+        self.lp_prev = lp
+
         y *= gain
 
-        # Smooth AGC (boosts active speech up toward 16000 RMS like MicYou, never boosts silence)
-        if agc_enabled and self.last_vad >= 0.25:
+        # Smooth AGC (user-controllable max boost 1.0x..8.0x toward 12500 RMS)
+        if agc_max > 1.05 and self.last_vad >= 0.28:
             cur_rms = float(np.sqrt(np.mean(y * y)) + 1e-9)
-            if cur_rms > 120.0:
-                desired = min(6.0, max(0.7, 16000.0 / cur_rms))
-                rate = 0.25 if desired < self.agc_gain else 0.14
+            if cur_rms > 150.0:
+                desired = min(agc_max, max(0.7, 12500.0 / cur_rms))
+                rate = 0.16 if desired < self.agc_gain else 0.07
                 self.agc_gain = (1.0 - rate) * self.agc_gain + rate * desired
-        elif not agc_enabled:
+        elif agc_max <= 1.05:
             self.agc_gain = 1.0
         y *= self.agc_gain
 
@@ -190,13 +203,12 @@ class DspProcessor:
         clean_db = 20.0 * math.log10(clean_rms / 32768.0)
 
         # Dual VAD + dB noise gate: require BOTH neural speech VAD and dB threshold
-        # so short desk bumps / mouse clicks (low VAD) never open the gate
         gate_open = True
         if gate_db > -64.5:
             vad_ok = (self.last_vad >= 0.38) if denoise_strength >= 0.2 else True
             speech_detected = (clean_db >= gate_db) and vad_ok
             if speech_detected:
-                self.hangover = 8  # ~160ms smooth tail
+                self.hangover = 8
                 self.gate_env = min(1.0, self.gate_env + 0.85)
             elif self.hangover > 0:
                 self.hangover -= 1
@@ -208,16 +220,19 @@ class DspProcessor:
         else:
             self.gate_env = 1.0
 
-        # Soft-knee limiter above 16000 to tame any transient yellow/red spikes
-        peak_mask = np.abs(y) > 16000.0
+        # Transparent soft-knee limiter above 24000 (keeps normal speech linear and natural)
+        peak_mask = np.abs(y) > 24000.0
         if np.any(peak_mask):
             sign = np.sign(y[peak_mask])
-            over = np.abs(y[peak_mask]) - 16000.0
-            y[peak_mask] = sign * (16000.0 + 16000.0 * np.tanh(over / 16000.0))
+            over = np.abs(y[peak_mask]) - 24000.0
+            y[peak_mask] = sign * (24000.0 + 8767.0 * np.tanh(over / 8767.0))
 
-        out_i16 = np.clip(y, -32768.0, 32767.0).astype(np.int16)
         out_rms = float(np.sqrt(np.mean(y * y)) + 1e-9)
         out_db = 20.0 * math.log10(out_rms / 32768.0)
+
+        # High-quality HQ resample 16kHz -> 48kHz native VB-Cable rate
+        y_48k = self.resampler.resample_chunk(y.astype(np.float32), last=False)
+        out_i16 = np.clip(y_48k, -32768.0, 32767.0).astype(np.int16)
         return out_i16, in_db, out_db, gate_open
 
 
@@ -240,10 +255,10 @@ def audio_worker(state: AudioState, port: int, dev_id: int, cli_log: bool = Fals
     fmt = WAVEFORMATEX()
     fmt.wFormatTag = 1
     fmt.nChannels = 1
-    fmt.nSamplesPerSec = 16000
+    fmt.nSamplesPerSec = 48000
     fmt.wBitsPerSample = 16
     fmt.nBlockAlign = 2
-    fmt.nAvgBytesPerSec = 32000
+    fmt.nAvgBytesPerSec = 96000
     fmt.cbSize = 0
 
     hwo = w.HANDLE()
@@ -255,7 +270,7 @@ def audio_worker(state: AudioState, port: int, dev_id: int, cli_log: bool = Fals
         winmm.timeEndPeriod(1)
         return
 
-    MAX_FRAME = 2048
+    MAX_FRAME = 4096
     POOL = 24
     hdrs = []
     bufs = []
@@ -288,7 +303,7 @@ def audio_worker(state: AudioState, port: int, dev_id: int, cli_log: bool = Fals
     ring_lock = threading.Lock()
     pcm_ring = bytearray()
     primed = False
-    CHUNK_BYTES = 320  # fixed 10ms (160 samples) matching RNNoise subframe for ultra-low latency
+    CHUNK_BYTES = 960  # fixed 10ms @ 48kHz (480 samples) steady-state waveOut frames
 
     def count_inflight():
         cnt = 0
@@ -345,7 +360,7 @@ def audio_worker(state: AudioState, port: int, dev_id: int, cli_log: bool = Fals
 
             if wrote_any:
                 with ring_lock:
-                    cur_ms = (count_inflight() * 10.0) + (len(pcm_ring) / 32.0)
+                    cur_ms = (count_inflight() * 10.0) + (len(pcm_ring) / 96.0)
                 with state.lock:
                     state.latency_ms = cur_ms
             else:
@@ -393,13 +408,13 @@ def audio_worker(state: AudioState, port: int, dev_id: int, cli_log: bool = Fals
                 denoise = state.denoise
                 gate_db = state.gate_db
                 muted = state.muted
-                agc_on = state.agc
+                agc_max = state.agc_max
                 recal = state.recalibrate
                 state.recalibrate = False
 
             pcm_in = np.frombuffer(raw[:n_samp * 2], dtype="<i2")
             pcm_out, in_db, out_db, gate_open = dsp.process_frame(
-                pcm_in, gain, denoise, gate_db, muted, recal, agc_on
+                pcm_in, gain, denoise, gate_db, muted, recal, agc_max
             )
             if len(pcm_out) == 0:
                 continue
@@ -450,7 +465,7 @@ def launch_gui(state: AudioState, port: int):
 
     root = tk.Tk()
     root.title("LMC-OS // 07 PC MIC")
-    root.geometry("472x448")
+    root.geometry("472x500")
     root.resizable(False, False)
     root.configure(bg=BG)
 
@@ -534,9 +549,14 @@ def launch_gui(state: AudioState, port: int):
         with state.lock:
             state.gain = v
 
+    def set_agc_max(v):
+        with state.lock:
+            state.agc_max = v
+
     add_slider(card_ctrl, "AI 降噪强度 [RNNOISE]", 0, 100, 5, int(state.denoise * 100), lambda v: f"{int(v)}%", set_denoise)
     add_slider(card_ctrl, "噪声门阈值 [NOISE GATE]", -65, -15, 1, state.gate_db, lambda v: "OFF" if v <= -64.5 else f"{int(v)} dB", set_gate)
-    add_slider(card_ctrl, "麦克风增益 [GAIN+AGC]", 1.0, 30.0, 0.5, state.gain, lambda v: f"{v:.1f}x", set_gain)
+    add_slider(card_ctrl, "麦克风增益 [GAIN]", 1.0, 30.0, 0.5, state.gain, lambda v: f"{v:.1f}x", set_gain)
+    add_slider(card_ctrl, "自动增益强度 [AGC BOOST]", 1.0, 8.0, 0.5, state.agc_max, lambda v: "OFF" if v <= 1.05 else f"{v:.1f}x", set_agc_max)
 
     # Latency Mode Buttons (inverted VFD glow when selected)
     lat_row = tk.Frame(card_ctrl, bg=CARD)
@@ -554,7 +574,7 @@ def launch_gui(state: AudioState, port: int):
             else:
                 btn.config(bg=ACCENT_DIM, fg=TEXT)
 
-    for mode, short_lbl in (("stable", "80ms"), ("balanced", "50ms"), ("low", "30ms"), ("ultra", "20ms")):
+    for mode, short_lbl in (("smooth", "100ms"), ("balanced", "50ms"), ("low", "30ms"), ("ultra", "20ms")):
         b = tk.Button(
             lat_row, text=short_lbl, relief="flat", font=("Consolas", 9, "bold"),
             padx=10, pady=2, bd=0, highlightthickness=1, highlightbackground=BORDER,
@@ -587,24 +607,6 @@ def launch_gui(state: AudioState, port: int):
         font=("Consolas", 9, "bold"), padx=12, pady=5, bd=0,
         highlightthickness=1, highlightbackground=BORDER, command=on_recal,
     ).pack(side="left")
-
-    def on_agc():
-        with state.lock:
-            state.agc = not state.agc
-            a = state.agc
-        btn_agc.config(
-            text="[AGC: ON]" if a else "[AGC: OFF]",
-            bg=ACCENT if a else ACCENT_DIM,
-            fg=BG if a else TEXT,
-        )
-
-    btn_agc = tk.Button(
-        act_row, text="[AGC: ON]" if state.agc else "[AGC: OFF]", relief="flat",
-        bg=ACCENT if state.agc else ACCENT_DIM, fg=BG if state.agc else TEXT,
-        font=("Consolas", 9, "bold"), padx=10, pady=5, bd=0,
-        highlightthickness=1, highlightbackground=BORDER, command=on_agc,
-    )
-    btn_agc.pack(side="left", padx=(8, 0))
 
     btn_mute = tk.Button(
         act_row, text="[MUTE]", relief="flat", bg=ACCENT_DIM, fg=TEXT,
@@ -679,7 +681,8 @@ def main():
     ap.add_argument("--gain", type=float, default=12.0)
     ap.add_argument("--denoise", type=float, default=1.0, help="0.0..1.0 RNNoise neural denoise strength")
     ap.add_argument("--gate", type=float, default=-42.0, help="Noise gate threshold in dBFS (-65 disables)")
-    ap.add_argument("--latency", choices=["ultra", "low", "balanced", "stable"], default="low")
+    ap.add_argument("--latency", choices=["ultra", "low", "balanced", "smooth"], default="balanced")
+    ap.add_argument("--agc", type=float, default=4.0, help="AGC max boost 1.0..8.0 (1.0 disables)")
     ap.add_argument("--no-gui", action="store_true")
     args = ap.parse_args()
 
@@ -688,6 +691,7 @@ def main():
         denoise=args.denoise,
         gate_db=args.gate,
         latency_mode=args.latency,
+        agc_max=args.agc,
     )
 
     t = threading.Thread(
