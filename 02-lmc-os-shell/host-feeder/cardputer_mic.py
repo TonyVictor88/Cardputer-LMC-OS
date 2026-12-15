@@ -16,6 +16,7 @@ import threading
 import time
 
 import numpy as np
+from pyrnnoise import RNNoise
 
 winmm = ctypes.windll.winmm
 CALLBACK_NULL = 0x00000000
@@ -79,7 +80,7 @@ def find_vbcable_device():
 class AudioState:
     """Thread-safe shared parameters and live telemetry between DSP thread and UI."""
 
-    def __init__(self, gain=5.0, denoise=0.75, gate_db=-45.0, latency_mode="low", muted=False):
+    def __init__(self, gain=5.0, denoise=1.0, gate_db=-40.0, latency_mode="low", muted=False):
         self.lock = threading.Lock()
         self.gain = float(gain)
         self.denoise = float(denoise)
@@ -102,74 +103,36 @@ class AudioState:
 
 
 class DspProcessor:
-    """50%-Overlap-Add Wiener spectral denoiser + 80Hz HPF + smooth noise gate."""
-
-    WIN_LEN = 512
-    HOP = 256
+    """MicYou-style PC DSP chain: 80Hz HPF -> RNNoise Neural NS+VAD -> Gain -> Gate -> Soft-Limiter."""
 
     def __init__(self):
-        # Periodic sqrt-Hann window for perfect 50%-OLA reconstruction
-        n = np.arange(self.WIN_LEN, dtype=np.float64)
-        self.win = np.sqrt(0.5 * (1.0 - np.cos(2.0 * np.pi * n / self.WIN_LEN)))
-        self.in_buf = np.zeros(self.WIN_LEN, dtype=np.float64)
-        self.ola_buf = np.zeros(self.WIN_LEN, dtype=np.float64)
-
-        n_bins = self.WIN_LEN // 2 + 1
-        self.noise_psd = np.full(n_bins, 1e4, dtype=np.float64)
-        self.gain_smooth = np.ones(n_bins, dtype=np.float64)
-        self.calib_left = 12  # ~192ms initial noise floor capture
+        self.rn = RNNoise(sample_rate=16000)
+        # 1st-order 80Hz high-pass state (alpha = 0.969 @ 16kHz)
+        self.hp_prev_x = 0.0
+        self.hp_prev_y = 0.0
+        self.dry_tail = np.zeros(0, dtype=np.float64)
         self.gate_env = 0.0
         self.hangover = 0
+        self.last_vad = 0.0
 
     def reset_noise(self):
-        self.calib_left = 12
-        self.gain_smooth.fill(0.1)
+        self.rn = RNNoise(sample_rate=16000)
+        self.dry_tail = np.zeros(0, dtype=np.float64)
 
-    def _process_hop(self, hop_samples, denoise_strength):
-        # Shift analysis buffer and append 256 new samples
-        self.in_buf[:self.HOP] = self.in_buf[self.HOP:]
-        self.in_buf[self.HOP:] = hop_samples
-
-        frame = self.in_buf * self.win
-        spec = np.fft.rfft(frame)
-
-        # 80Hz high-pass in frequency domain (bin width = 16000/512 = 31.25 Hz)
-        spec[0] = 0.0
-        spec[1] = 0.0
-        spec[2] *= 0.35
-
-        if denoise_strength > 0.01:
-            mag2 = (spec.real * spec.real) + (spec.imag * spec.imag)
-            if self.calib_left > 0:
-                if self.calib_left == 12:
-                    self.noise_psd = mag2.copy()
-                else:
-                    self.noise_psd = 0.75 * self.noise_psd + 0.25 * mag2
-                self.calib_left -= 1
-            else:
-                total_e = float(np.sum(mag2[3:]))
-                noise_e = float(np.sum(self.noise_psd[3:])) + 1e-9
-                if total_e / noise_e < 2.2:
-                    self.noise_psd = 0.92 * self.noise_psd + 0.08 * mag2
-                else:
-                    # Slow downward tracking so room noise drops are still learned
-                    self.noise_psd = np.minimum(self.noise_psd, 0.996 * self.noise_psd + 0.004 * mag2)
-
-            alpha = 1.0 + 2.6 * denoise_strength
-            floor = 0.14 * (1.0 - 0.85 * denoise_strength)
-            g_inst = np.maximum(floor, 1.0 - alpha * (self.noise_psd / (mag2 + 1e-9)))
-            # Temporal + 3-bin spectral smoothing prevents watery musical noise
-            self.gain_smooth = 0.55 * self.gain_smooth + 0.45 * g_inst
-            g_pad = np.pad(self.gain_smooth, (1, 1), mode="edge")
-            g_filt = 0.25 * g_pad[:-2] + 0.50 * g_pad[1:-1] + 0.25 * g_pad[2:]
-            spec *= g_filt
-
-        recon = np.fft.irfft(spec, n=self.WIN_LEN) * self.win
-        self.ola_buf += recon
-        out_hop = self.ola_buf[:self.HOP].copy()
-        self.ola_buf[:self.HOP] = self.ola_buf[self.HOP:]
-        self.ola_buf[self.HOP:] = 0.0
-        return out_hop
+    def _hpf_80hz(self, x_f64):
+        out = np.empty_like(x_f64)
+        px = self.hp_prev_x
+        py = self.hp_prev_y
+        a = 0.969
+        for i in range(len(x_f64)):
+            xi = x_f64[i]
+            yi = a * (py + xi - px)
+            px = xi
+            py = yi
+            out[i] = yi
+        self.hp_prev_x = px
+        self.hp_prev_y = py
+        return out
 
     def process_frame(self, pcm_i16, gain, denoise_strength, gate_db, muted, recalibrate):
         if recalibrate:
@@ -179,34 +142,52 @@ class DspProcessor:
         in_rms = float(np.sqrt(np.mean(x * x)) + 1e-9)
         in_db = 20.0 * math.log10(in_rms / 32768.0)
 
+        x_hp = self._hpf_80hz(x)
+        x_hp_i16 = np.clip(x_hp, -32768.0, 32767.0).astype(np.int16)
+
+        # Keep dry buffer aligned with RNNoise's 160-sample (10ms) subframe output
+        self.dry_tail = np.concatenate((self.dry_tail, x_hp))
+
+        wet_chunks = []
+        vad_max = 0.0
+        for prob, out_sub in self.rn.denoise_chunk(x_hp_i16, partial=False):
+            p = float(prob.flat[0])
+            if p > vad_max:
+                vad_max = p
+            wet_chunks.append(out_sub.reshape(-1).astype(np.float64))
+
+        if not wet_chunks:
+            return np.zeros(0, dtype=np.int16), in_db, -90.0, False
+
+        wet = np.concatenate(wet_chunks)
+        n_out = len(wet)
+        dry = self.dry_tail[:n_out]
+        self.dry_tail = self.dry_tail[n_out:]
+        self.last_vad = 0.4 * self.last_vad + 0.6 * vad_max
+
         if muted:
-            return np.zeros_like(pcm_i16), in_db, -90.0, False
+            return np.zeros(n_out, dtype=np.int16), in_db, -90.0, False
 
-        # Process in 256-sample hops (16ms) for 50% OLA continuity
-        chunks = []
-        for off in range(0, len(x), self.HOP):
-            hop = x[off:off + self.HOP]
-            if len(hop) < self.HOP:
-                hop = np.pad(hop, (0, self.HOP - len(hop)))
-            chunks.append(self._process_hop(hop, denoise_strength)[:len(x) - off])
-        y = np.concatenate(chunks)[:len(x)]
-
-        # Apply gain first, then evaluate noise gate on boosted clean signal
+        # Wet/dry mix based on denoise_strength (0.0..1.0)
+        y = dry * (1.0 - denoise_strength) + wet * denoise_strength
         y *= gain
+
         clean_rms = float(np.sqrt(np.mean(y * y)) + 1e-9)
         clean_db = 20.0 * math.log10(clean_rms / 32768.0)
 
+        # Dual VAD + dB noise gate (like MicYou PureVox + VAD)
         gate_open = True
         if gate_db > -64.5:
-            if clean_db >= gate_db:
+            speech_detected = (clean_db >= gate_db) and (self.last_vad >= 0.25 or denoise_strength < 0.15)
+            if speech_detected:
                 self.hangover = 6  # ~192ms hangover
-                self.gate_env = min(1.0, self.gate_env + 0.65)
+                self.gate_env = min(1.0, self.gate_env + 0.70)
             elif self.hangover > 0:
                 self.hangover -= 1
                 self.gate_env = min(1.0, self.gate_env + 0.35)
             else:
                 gate_open = False
-                self.gate_env = max(0.0, self.gate_env * 0.72 - 0.02)
+                self.gate_env = max(0.0, self.gate_env * 0.70 - 0.03)
             y *= self.gate_env
         else:
             self.gate_env = 1.0
@@ -256,7 +237,7 @@ def audio_worker(state: AudioState, port: int, dev_id: int, cli_log: bool = Fals
         winmm.timeEndPeriod(1)
         return
 
-    MAX_FRAME = 1024
+    MAX_FRAME = 2048
     POOL = 24
     hdrs = []
     bufs = []
@@ -349,6 +330,8 @@ def audio_worker(state: AudioState, port: int, dev_id: int, cli_log: bool = Fals
             pcm_out, in_db, out_db, gate_open = dsp.process_frame(
                 pcm_in, gain, denoise, gate_db, muted, recal
             )
+            if len(pcm_out) == 0:
+                continue
             pcm_bytes = pcm_out.tobytes()
 
             jitter.append(pcm_bytes)
@@ -504,7 +487,7 @@ def launch_gui(state: AudioState, port: int):
         with state.lock:
             state.gain = v
 
-    add_slider(card_ctrl, "DENOISE  [WIENER 50%-OLA]", 0, 100, 5, int(state.denoise * 100), lambda v: f"{int(v)}%", set_denoise)
+    add_slider(card_ctrl, "DENOISE  [RNNOISE AI]", 0, 100, 5, int(state.denoise * 100), lambda v: f"{int(v)}%", set_denoise)
     add_slider(card_ctrl, "NOISE GATE [THRESHOLD]", -65, -15, 1, state.gate_db, lambda v: "OFF" if v <= -64.5 else f"{int(v)} dB", set_gate)
     add_slider(card_ctrl, "MIC GAIN [SOFT-LIMIT]", 1.0, 10.0, 0.5, state.gain, lambda v: f"{v:.1f}x", set_gain)
 
@@ -629,8 +612,8 @@ def main():
     ap.add_argument("--port", type=int, default=19890)
     ap.add_argument("--device", type=int, default=-1)
     ap.add_argument("--gain", type=float, default=5.0)
-    ap.add_argument("--denoise", type=float, default=0.75, help="0.0..1.0 Wiener spectral denoise strength")
-    ap.add_argument("--gate", type=float, default=-45.0, help="Noise gate threshold in dBFS (-65 disables)")
+    ap.add_argument("--denoise", type=float, default=1.0, help="0.0..1.0 RNNoise neural denoise strength")
+    ap.add_argument("--gate", type=float, default=-40.0, help="Noise gate threshold in dBFS (-65 disables)")
     ap.add_argument("--latency", choices=["low", "balanced", "stable"], default="low")
     ap.add_argument("--no-gui", action="store_true")
     args = ap.parse_args()
