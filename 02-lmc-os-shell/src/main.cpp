@@ -568,11 +568,12 @@ static void setDemoMic(bool on) {
     mcfg.sample_rate = g_micSampleRate;
     M5Cardputer.Mic.config(mcfg);
     if (M5Cardputer.Mic.begin()) {
+      WiFi.setSleep(false);
       g_micUdp.begin(MIC_UDP_PORT);
       g_micActive = true;
       g_micPktWinMs = millis();
       g_micTxPkts = 0;
-      xTaskCreatePinnedToCore(micStreamTask, "mic_tx", 4096, nullptr, 2, &g_micTaskHandle, 0);
+      xTaskCreatePinnedToCore(micStreamTask, "mic_tx", 4096, nullptr, 3, &g_micTaskHandle, 0);
     }
   } else if (!on && g_micActive) {
     g_micActive = false;
@@ -1668,10 +1669,12 @@ void setup() {
   g_prefs.end();
   if (savedSsid.length() > 0) {
     WiFi.mode(WIFI_STA);
+    WiFi.setSleep(false);
     WiFi.begin(savedSsid.c_str(), savedPass.c_str());
     g_wifiIp = "JOINING";
   } else {
     WiFi.mode(WIFI_STA);
+    WiFi.setSleep(false);
     WiFi.begin(); // Try ESP32 NVS saved Wi-Fi if previously configured
     g_wifiIp = "JOINING";
   }
