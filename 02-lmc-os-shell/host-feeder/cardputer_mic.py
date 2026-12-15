@@ -108,6 +108,7 @@ class AudioState:
         self.agc_max = float(agc_max)
         self.algo = algo if algo in ALGO_LABELS else "gtcrn"
         self.aec = bool(aec)
+        self.monitor = False
         self.target_rate = 24000
         self.actual_rate = 24000
         self.pending_rate_cmd = False
@@ -289,6 +290,11 @@ class DspProcessor:
         self.hp_prev_x = 0.0
         self.hp_prev_y = 0.0
         self.dry_tail = np.zeros(0, dtype=np.float64)
+        self.aec_mic_tail = np.zeros(0, dtype=np.float64)
+        self.aec_ref_tail = np.zeros(0, dtype=np.float64)
+        self.gtcrn_tail = np.zeros(0, dtype=np.float32)
+        self.gtcrn_dry_tail = np.zeros(0, dtype=np.float32)
+        self.wiener_tail = np.zeros(0, dtype=np.float64)
         self.gate_env = 0.0
         self.hangover = 0
         self.last_vad = 0.0
@@ -332,6 +338,11 @@ class DspProcessor:
     def reset_noise(self):
         self.rn = RNNoise(sample_rate=16000)
         self.dry_tail = np.zeros(0, dtype=np.float64)
+        self.aec_mic_tail = np.zeros(0, dtype=np.float64)
+        self.aec_ref_tail = np.zeros(0, dtype=np.float64)
+        self.gtcrn_tail = np.zeros(0, dtype=np.float32)
+        self.gtcrn_dry_tail = np.zeros(0, dtype=np.float32)
+        self.wiener_tail = np.zeros(0, dtype=np.float64)
         self.in_buf16.fill(0.0)
         self.ola_buf16.fill(0.0)
         self.in_buf24.fill(0.0)
@@ -427,15 +438,20 @@ class DspProcessor:
         x_hp = self._hpf_80hz(x)
 
         if aec_enabled and ref_f64 is not None and len(ref_f64) >= len(x_hp):
+            self.aec_mic_tail = np.concatenate((self.aec_mic_tail, x_hp))
+            self.aec_ref_tail = np.concatenate((self.aec_ref_tail, ref_f64[:len(x_hp)]))
+            n_aec = (min(len(self.aec_mic_tail), len(self.aec_ref_tail)) // self.HOP_24) * self.HOP_24
+            if n_aec == 0:
+                return np.zeros(0, dtype=np.int16), in_db, -90.0, False
             aec_parts = []
-            for off in range(0, len(x_hp), self.HOP_24):
-                mh = x_hp[off:off + self.HOP_24]
-                rh = ref_f64[off:off + self.HOP_24]
-                if len(mh) < self.HOP_24:
-                    mh = np.pad(mh, (0, self.HOP_24 - len(mh)))
-                    rh = np.pad(rh, (0, self.HOP_24 - len(rh)))
-                aec_parts.append(self.aec.process_hop(mh, rh)[:len(x_hp) - off])
-            x_hp = np.concatenate(aec_parts)[:len(x_hp)]
+            for off in range(0, n_aec, self.HOP_24):
+                aec_parts.append(self.aec.process_hop(
+                    self.aec_mic_tail[off:off + self.HOP_24],
+                    self.aec_ref_tail[off:off + self.HOP_24],
+                ))
+            self.aec_mic_tail = self.aec_mic_tail[n_aec:]
+            self.aec_ref_tail = self.aec_ref_tail[n_aec:]
+            x_hp = np.concatenate(aec_parts)
 
         if algo in ("rnnoise", "gtcrn"):
             x16 = self.rs_24_to_16.resample_chunk(x_hp.astype(np.float32), last=False)
@@ -460,26 +476,33 @@ class DspProcessor:
                 self.last_vad = 0.4 * self.last_vad + 0.6 * vad_max
                 y16 = dry * (1.0 - denoise_strength) + wet * denoise_strength
             else:
+                self.gtcrn_tail = np.concatenate((self.gtcrn_tail, x16))
+                self.gtcrn_dry_tail = np.concatenate((self.gtcrn_dry_tail, x16))
+                n_gt = (len(self.gtcrn_tail) // self.HOP_16) * self.HOP_16
+                if n_gt == 0:
+                    return np.zeros(0, dtype=np.int16), in_db, -90.0, False
                 wet_parts = []
-                for off in range(0, len(x16), self.HOP_16):
-                    hop = x16[off:off + self.HOP_16]
-                    if len(hop) < self.HOP_16:
-                        hop = np.pad(hop, (0, self.HOP_16 - len(hop)))
-                    wet_parts.append(self._run_gtcrn_hop(hop)[:len(x16) - off])
-                wet = np.concatenate(wet_parts)[:len(x16)]
+                for off in range(0, n_gt, self.HOP_16):
+                    wet_parts.append(self._run_gtcrn_hop(self.gtcrn_tail[off:off + self.HOP_16]))
+                self.gtcrn_tail = self.gtcrn_tail[n_gt:]
+                dry16 = self.gtcrn_dry_tail[:n_gt].astype(np.float64)
+                self.gtcrn_dry_tail = self.gtcrn_dry_tail[n_gt:]
+                wet = np.concatenate(wet_parts)
                 self.last_vad = 0.6
-                y16 = x16.astype(np.float64) * (1.0 - denoise_strength) + wet * denoise_strength
+                y16 = dry16 * (1.0 - denoise_strength) + wet * denoise_strength
             y = self.rs_16_to_24.resample_chunk(y16.astype(np.float32), last=False).astype(np.float64)
             if len(y) == 0:
                 return np.zeros(0, dtype=np.int16), in_db, -90.0, False
         elif algo == "wiener":
+            self.wiener_tail = np.concatenate((self.wiener_tail, x_hp))
+            n_wi = (len(self.wiener_tail) // self.HOP_24) * self.HOP_24
+            if n_wi == 0:
+                return np.zeros(0, dtype=np.int16), in_db, -90.0, False
             wet_parts = []
-            for off in range(0, len(x_hp), self.HOP_24):
-                hop = x_hp[off:off + self.HOP_24]
-                if len(hop) < self.HOP_24:
-                    hop = np.pad(hop, (0, self.HOP_24 - len(hop)))
-                wet_parts.append(self._run_wiener_hop(hop, denoise_strength)[:len(x_hp) - off])
-            y = np.concatenate(wet_parts)[:len(x_hp)]
+            for off in range(0, n_wi, self.HOP_24):
+                wet_parts.append(self._run_wiener_hop(self.wiener_tail[off:off + self.HOP_24], denoise_strength))
+            self.wiener_tail = self.wiener_tail[n_wi:]
+            y = np.concatenate(wet_parts)
             self.last_vad = 0.6
         else:  # "raw" 24kHz full-bandwidth
             y = x_hp.copy()
@@ -586,6 +609,24 @@ def audio_worker(state: AudioState, port: int, dev_id: int, cli_log: bool = Fals
         hdrs.append(h)
         bufs.append(b)
 
+    # Optional sidetone monitor output on Windows Default Speaker/Headphones (WAVE_MAPPER)
+    hwo_mon = w.HANDLE()
+    mon_hdrs, mon_bufs = [], []
+    mon_idx = 0
+    if winmm.waveOutOpen(ctypes.byref(hwo_mon), 0xFFFFFFFF, ctypes.byref(fmt), 0, 0, CALLBACK_NULL) == 0:
+        for _ in range(POOL):
+            mb = ctypes.create_string_buffer(MAX_FRAME)
+            mh = WAVEHDR()
+            mh.lpData = ctypes.cast(mb, ctypes.c_char_p)
+            mh.dwBufferLength = MAX_FRAME
+            mh.dwFlags = 0
+            winmm.waveOutPrepareHeader(hwo_mon, ctypes.byref(mh), ctypes.sizeof(mh))
+            mh.dwFlags |= WHDR_DONE
+            mon_hdrs.append(mh)
+            mon_bufs.append(mb)
+    else:
+        hwo_mon = None
+
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
@@ -616,8 +657,20 @@ def audio_worker(state: AudioState, port: int, dev_id: int, cli_log: bool = Fals
         return cnt
 
     def flush_frame(pcm_bytes):
-        nonlocal idx, pkts
+        nonlocal idx, pkts, mon_idx
         flen = len(pcm_bytes)
+        with state.lock:
+            mon_on = state.monitor
+        if mon_on and hwo_mon is not None:
+            for _ in range(POOL):
+                mh = mon_hdrs[mon_idx]
+                mb = mon_bufs[mon_idx]
+                mon_idx = (mon_idx + 1) % POOL
+                if mh.dwFlags & WHDR_DONE:
+                    ctypes.memmove(mb, pcm_bytes, flen)
+                    mh.dwBufferLength = flen
+                    winmm.waveOutWrite(hwo_mon, ctypes.byref(mh), ctypes.sizeof(mh))
+                    break
         for _ in range(POOL):
             h = hdrs[idx]
             b = bufs[idx]
@@ -760,6 +813,11 @@ def audio_worker(state: AudioState, port: int, dev_id: int, cli_log: bool = Fals
                 last_log = now
     finally:
         loopback.stop()
+        if hwo_mon is not None:
+            winmm.waveOutReset(hwo_mon)
+            for mh in mon_hdrs:
+                winmm.waveOutUnprepareHeader(hwo_mon, ctypes.byref(mh), ctypes.sizeof(mh))
+            winmm.waveOutClose(hwo_mon)
         winmm.waveOutReset(hwo)
         for h in hdrs:
             winmm.waveOutUnprepareHeader(hwo, ctypes.byref(h), ctypes.sizeof(h))
@@ -1050,6 +1108,24 @@ def launch_gui(state: AudioState, port: int):
         highlightthickness=1, highlightbackground=BORDER, command=on_aec,
     )
     btn_aec.pack(side="left", padx=(8, 0))
+
+    def on_monitor():
+        with state.lock:
+            state.monitor = not state.monitor
+            mon = state.monitor
+        btn_mon.config(
+            text="[返听: ON]" if mon else "[返听: OFF]",
+            bg=ACCENT if mon else ACCENT_DIM,
+            fg=BG if mon else TEXT,
+        )
+
+    btn_mon = tk.Button(
+        act_row, text="[返听: OFF]", relief="flat",
+        bg=ACCENT_DIM, fg=TEXT,
+        font=("Consolas", 9, "bold"), padx=10, pady=5, bd=0,
+        highlightthickness=1, highlightbackground=BORDER, command=on_monitor,
+    )
+    btn_mon.pack(side="left", padx=(8, 0))
 
     btn_mute = tk.Button(
         act_row, text="[MUTE]", relief="flat", bg=ACCENT_DIM, fg=TEXT,
