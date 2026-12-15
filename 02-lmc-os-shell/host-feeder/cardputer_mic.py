@@ -23,9 +23,10 @@ CALLBACK_NULL = 0x00000000
 WHDR_DONE = 0x00000001
 
 LATENCY_PRESETS = {
-    "low": (2, 5, "低延迟 ~50ms"),
-    "balanced": (3, 7, "均衡 ~90ms"),
-    "stable": (5, 10, "抗抖动 ~150ms"),
+    "ultra": (2, 4, "极低 20ms"),
+    "low": (3, 6, "低延迟 30ms"),
+    "balanced": (5, 9, "均衡 50ms"),
+    "stable": (8, 14, "抗抖动 80ms"),
 }
 
 
@@ -188,27 +189,31 @@ class DspProcessor:
         clean_rms = float(np.sqrt(np.mean(y * y)) + 1e-9)
         clean_db = 20.0 * math.log10(clean_rms / 32768.0)
 
-        # Dual VAD + dB noise gate with generous hangover so syllables never chop
+        # Dual VAD + dB noise gate: require BOTH neural speech VAD and dB threshold
+        # so short desk bumps / mouse clicks (low VAD) never open the gate
         gate_open = True
         if gate_db > -64.5:
-            speech_detected = (clean_db >= gate_db) or (self.last_vad >= 0.45 and clean_db >= gate_db - 10.0)
+            vad_ok = (self.last_vad >= 0.38) if denoise_strength >= 0.2 else True
+            speech_detected = (clean_db >= gate_db) and vad_ok
             if speech_detected:
-                self.hangover = 10  # ~320ms hangover
-                self.gate_env = min(1.0, self.gate_env + 0.80)
+                self.hangover = 8  # ~160ms smooth tail
+                self.gate_env = min(1.0, self.gate_env + 0.85)
             elif self.hangover > 0:
                 self.hangover -= 1
-                self.gate_env = min(1.0, self.gate_env + 0.35)
+                self.gate_env = min(1.0, self.gate_env + 0.40)
             else:
                 gate_open = False
-                self.gate_env = max(0.0, self.gate_env * 0.72 - 0.02)
+                self.gate_env = max(0.0, self.gate_env * 0.68 - 0.03)
             y *= self.gate_env
         else:
             self.gate_env = 1.0
 
-        # Smooth tanh soft-limiter above 24000
-        peak_mask = np.abs(y) > 24000.0
+        # Soft-knee limiter above 16000 to tame any transient yellow/red spikes
+        peak_mask = np.abs(y) > 16000.0
         if np.any(peak_mask):
-            y[peak_mask] = 32767.0 * np.tanh(y[peak_mask] / 32767.0)
+            sign = np.sign(y[peak_mask])
+            over = np.abs(y[peak_mask]) - 16000.0
+            y[peak_mask] = sign * (16000.0 + 16000.0 * np.tanh(over / 16000.0))
 
         out_i16 = np.clip(y, -32768.0, 32767.0).astype(np.int16)
         out_rms = float(np.sqrt(np.mean(y * y)) + 1e-9)
@@ -283,7 +288,7 @@ def audio_worker(state: AudioState, port: int, dev_id: int, cli_log: bool = Fals
     ring_lock = threading.Lock()
     pcm_ring = bytearray()
     primed = False
-    CHUNK_BYTES = 960  # fixed 30ms (480 samples) steady-state waveOut frames
+    CHUNK_BYTES = 320  # fixed 10ms (160 samples) matching RNNoise subframe for ultra-low latency
 
     def count_inflight():
         cnt = 0
@@ -330,19 +335,21 @@ def audio_worker(state: AudioState, port: int, dev_id: int, cli_log: bool = Fals
                         with state.lock:
                             state.dropped_pkts += 1
 
-                to_write = None
-                if primed and len(pcm_ring) >= CHUNK_BYTES and count_inflight() < max_inflight:
-                    to_write = bytes(pcm_ring[:CHUNK_BYTES])
-                    del pcm_ring[:CHUNK_BYTES]
+                wrote_any = False
 
-            if to_write is not None:
-                flush_frame(to_write)
+                while primed and len(pcm_ring) >= CHUNK_BYTES and count_inflight() < max_inflight:
+                    chunk = bytes(pcm_ring[:CHUNK_BYTES])
+                    del pcm_ring[:CHUNK_BYTES]
+                    flush_frame(chunk)
+                    wrote_any = True
+
+            if wrote_any:
                 with ring_lock:
-                    cur_ms = (count_inflight() * 30.0) + (len(pcm_ring) / 32.0)
+                    cur_ms = (count_inflight() * 10.0) + (len(pcm_ring) / 32.0)
                 with state.lock:
                     state.latency_ms = cur_ms
             else:
-                time.sleep(0.005)
+                time.sleep(0.002)
 
     pt = threading.Thread(target=player_loop, daemon=True)
     pt.start()
@@ -547,7 +554,7 @@ def launch_gui(state: AudioState, port: int):
             else:
                 btn.config(bg=ACCENT_DIM, fg=TEXT)
 
-    for mode, short_lbl in (("stable", "150ms"), ("balanced", "90ms"), ("low", "50ms")):
+    for mode, short_lbl in (("stable", "80ms"), ("balanced", "50ms"), ("low", "30ms"), ("ultra", "20ms")):
         b = tk.Button(
             lat_row, text=short_lbl, relief="flat", font=("Consolas", 9, "bold"),
             padx=10, pady=2, bd=0, highlightthickness=1, highlightbackground=BORDER,
@@ -672,7 +679,7 @@ def main():
     ap.add_argument("--gain", type=float, default=12.0)
     ap.add_argument("--denoise", type=float, default=1.0, help="0.0..1.0 RNNoise neural denoise strength")
     ap.add_argument("--gate", type=float, default=-42.0, help="Noise gate threshold in dBFS (-65 disables)")
-    ap.add_argument("--latency", choices=["low", "balanced", "stable"], default="low")
+    ap.add_argument("--latency", choices=["ultra", "low", "balanced", "stable"], default="low")
     ap.add_argument("--no-gui", action="store_true")
     args = ap.parse_args()
 
