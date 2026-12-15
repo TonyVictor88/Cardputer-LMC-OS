@@ -171,10 +171,9 @@ class DspProcessor:
         if muted:
             return np.zeros(n_out, dtype=np.int16), in_db, -90.0, False
 
-        # Dynamic wet/dry blend: keep natural Cardputer voice timbre during speech,
-        # full RNNoise suppression during pauses (avoids robotic vocoder artifacts)
-        eff_wet = denoise_strength * (0.72 if self.last_vad >= 0.35 else 1.0)
-        y = dry * (1.0 - eff_wet) + wet * eff_wet
+        # Pure RNNoise output at 100% slider (no dry hiss leak while speaking);
+        # native 16kHz waveOut keeps natural voice timbre without electronic artifacts
+        y = dry * (1.0 - denoise_strength) + wet * denoise_strength
 
         y *= gain
 
